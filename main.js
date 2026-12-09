@@ -8,7 +8,7 @@
  * compression is CompressionStream, both native.
  *
  * Design notes and the reasoning behind the trade-offs:
- * docs/superpowers/specs/2026-08-18-sync-plugin-design.md
+ * 2026-08-18-sync-plugin-design.md (internal, not published)
  *
  * The pure functions below are exported by name so `self-check.mjs` can run
  * them under plain node; the plugin itself is the default export.
@@ -982,7 +982,7 @@ export function mergeLines(base, l, r, localNewer) {
 // "which side is local", so mergeObject(b, L, R, x) == mergeObject(b, R, L, !x).
 
 // ------------------------------------------------------- structural JSON merge
-// SYNC-STRUCT (Hive #6; spec docs/superpowers/specs/2026-10-06-sync-structural-json-merge.md).
+// SYNC-STRUCT (Hive #6; spec 2026-10-06-sync-structural-json-merge.md (internal, not published)).
 // Boards keep a whole canvas in one prop or one line of content, so the
 // key-by-key / line-by-line merge clashed on any two concurrent edits and made
 // a conflict copy of the whole board. These merge by item id instead, like
@@ -1190,7 +1190,7 @@ function mergeDeps(b, l, r, localNewer) {
   };
   const [ib, il, ir] = [b, l, r].map(items);
   if (!ib || !il || !ir) return null;
-  // Only `kind` clashes are silent (Szymon 06.10); a clash on any other field
+  // Only `kind` clashes are silent; a clash on any other field
   // (a note, an unknown field) keeps the newer value and makes a conflict copy.
   const m = mergeIdList(ib, il, ir, localNewer, { layout: ["kind"] });
   return { value: m.list.map(({ id, ...rest }) => ({ on: id, ...rest })), lost: m.lost };
@@ -1205,7 +1205,7 @@ const STRUCTURED_PROPS = {
   // Each item must pass its reader (readMarkers, viewsFromObject) on every
   // side, or the merge would keep it and the reader drop it (Codex on #6).
   "tw.timeline": idListProp({ layout: ["x", "jump"] }, (m) => Number.isFinite(m.x)),
-  // Szymon 06.10: a view setting never costs a project a conflict copy.
+  // A view setting never costs a project a conflict copy.
   _views: idListProp({ silent: true }, (v) => typeof v.layout === "string"),
 };
 
@@ -2973,7 +2973,7 @@ export default {
   manifest: {
     id: "notible.sync",
     name: "Notible Sync",
-    version: "0.4.9",
+    version: "0.4.11",
     apiVersion: "1.26",
     description: "Keep this workspace the same on your own computers through your Google Drive. Everything is encrypted on your computer first, so neither Notible nor Google can read it.",
     author: "Notible",
@@ -3012,7 +3012,7 @@ export default {
 
     this._disposables.push(context.commands.register({
       id: "now",
-      name: t("Secure Sync: sync now"),
+      get name() { return t("Secure Sync: sync now"); },
       description: t("Push this device's snapshot and take in the others."),
       execute: () => sync.run(),
     }));

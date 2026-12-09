@@ -186,7 +186,7 @@ assert.deepEqual(mediaNamesIn(`two ![](media/${IMG}) and ![](media/${IMG})`), [I
 assert.deepEqual(mediaNamesIn("no pictures"), []);
 assert.deepEqual(mediaNamesIn(null), [], "content is not always a string");
 // Pre-migration content and other people's servers are not our files.
-assert.deepEqual(mediaNamesIn(`![](C:/Users/Sz/media/${IMG})`), [IMG],
+assert.deepEqual(mediaNamesIn(`![](C:/Users/me/media/${IMG})`), [IMG],
   "a path ending in media/<uuid> still names our file");
 assert.deepEqual(mediaNamesIn(`![](media/${IMG.replace(".png", ".exe")})`), [],
   "only extensions Core actually writes");
