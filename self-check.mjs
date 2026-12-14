@@ -303,7 +303,7 @@ assert.equal(planApply(two, "unrelated").apply.objects.length, 2);
   assert.ok(!run.includes("planConflicts("), "run() no longer calls planConflicts directly");
   const manifest = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
   assert.equal(manifest.apiVersion, "1.26");
-  assert.equal(manifest.minCoreVersion, "0.95.0");
+  assert.equal(manifest.minCoreVersion, "1.1.0");
   assert.match(src, /apiVersion: "1\.26"/);
   const forget = src.slice(src.indexOf("  async forgetLineage() {"), src.indexOf("\n  }\n", src.indexOf("  async forgetLineage() {")));
   assert.ok(forget.includes("resetLineage(this.context.store)") && forget.includes("markReseed("), "forgetLineage wipes and marks a re-seed");

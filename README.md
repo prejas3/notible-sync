@@ -10,7 +10,7 @@ Replicates your workspace between your own machines through your own Google
 Drive. There is no Notible server and there cannot be one: everything that
 leaves a device is encrypted with a key that only your devices have.
 
-Requires Notible **0.95.0** or later (Plugin API 1.26).
+Requires Notible **1.1.0** or later (Plugin API 1.26).
 
 ## How it works
 
@@ -43,7 +43,7 @@ not in the snapshot: the snapshot is sent every cycle, and a 20 MB screenshot
 inside it would be a transfer bill, not sync. They sit in a `media/`
 subfolder, apart from the snapshots.
 
-**You have to turn this on first:** Settings → Files & links → "Let plugins
+**You have to turn this on first:** Settings → Plugins → Access → "Let plugins
 read pasted images". It is off by default, and turning it on opens a native
 dialog. The reason is unpleasant and you should know it: Notible cannot tell
 plugins apart, so once this is on, **every** installed plugin can read your

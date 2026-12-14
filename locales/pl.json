@@ -1,5 +1,6 @@
 {
   "strings": {
+    "Keep this workspace the same on your own computers through your Google Drive. Everything is encrypted on your computer first, so neither Notible nor Google can read it.": "Synchronizuj przestrzeń roboczą na swoich komputerach przez Dysk Google. Dane są szyfrowane na Twoim komputerze, więc ani Notible, ani Google nie mogą ich odczytać.",
     "Sync brought back '{title}': it was edited on {device} after you deleted it.": "Synchronizacja przywróciła „{title}”: po usunięciu była edytowana na urządzeniu {device}.",
     "Sync kept your edit to '{title}': it had been deleted on {device}.": "Synchronizacja zachowała Twoją zmianę w „{title}”: notatkę usunięto na urządzeniu {device}.",
     "Sync kept your edit to '{title}', but {device} moved it to the trash.": "Synchronizacja zachowała Twoją zmianę w „{title}”, ale notatkę przeniesiono do kosza na urządzeniu {device}.",
@@ -66,7 +67,7 @@
     "Not connected": "Nie połączono",
     "Sign out and revoke access": "Wyloguj i cofnij dostęp",
     "Snapshots live in a visible “{folder}” folder on your Drive.": "Migawki są w widocznym folderze „{folder}” na Twoim Dysku.",
-    "Pasted images go in its “media” subfolder, and only travel while Settings → Files & links → “Let plugins read pasted images” is on. Notes sync either way.": "Wklejone obrazy trafiają do jego podfolderu „media” i są przesyłane tylko wtedy, gdy włączone jest Ustawienia → Pliki i linki → „Pozwól wtyczkom czytać wklejone obrazy”. Notatki synchronizują się zawsze.",
+    "Pasted images go in its “media” subfolder, and only travel while Settings → Plugins → Access → “Let plugins read pasted images” is on. Notes sync either way.": "Wklejone obrazy trafiają do jego podfolderu „media” i są przesyłane tylko wtedy, gdy włączone jest Ustawienia → Wtyczki → Dostęp → „Pozwól wtyczkom czytać wklejone obrazy”. Notatki synchronizują się zawsze.",
     "Sign in with Google": "Zaloguj się przez Google",
     "Notible encrypts your notes before they leave this device.": "Notible szyfruje Twoje notatki, zanim opuszczą to urządzenie.",
     "Finish signing in in your browser, then come back here.": "Dokończ logowanie w przeglądarce, a potem wróć tutaj.",
@@ -88,7 +89,7 @@
     "Synchronise": "Synchronizuj",
     "Synchronise now": "Synchronizuj teraz",
     "The first run uploads this device’s workspace and downloads the others. Nothing is merged or deleted automatically.": "Pierwsze uruchomienie wysyła przestrzeń roboczą tego urządzenia i pobiera pozostałe. Nic nie jest automatycznie scalane ani usuwane.",
-    "Pasted images travel too, but only while Settings → Files & links → “Let plugins read pasted images” is on. Notes sync either way.": "Wklejone obrazy też są przesyłane, ale tylko gdy włączone jest Ustawienia → Pliki i linki → „Pozwól wtyczkom czytać wklejone obrazy”. Notatki synchronizują się zawsze.",
+    "Pasted images travel too, but only while Settings → Plugins → Access → “Let plugins read pasted images” is on. Notes sync either way.": "Wklejone obrazy też są przesyłane, ale tylko gdy włączone jest Ustawienia → Wtyczki → Dostęp → „Pozwól wtyczkom czytać wklejone obrazy”. Notatki synchronizują się zawsze.",
     "Connect Google Drive and pair this device to enable synchronisation.": "Połącz Dysk Google i sparuj to urządzenie, aby włączyć synchronizację.",
     "Automatic synchronisation": "Automatyczna synchronizacja",
     "Optional": "Opcjonalne",
