@@ -122,3 +122,7 @@ Trash-only changes no longer create conflict copies, including with stale sync b
 ## 0.4.7: three-way merge
 
 A note changed on two devices between syncs now keeps both changes when they touch different lines, and the same works for titles and properties. The plugin keeps a short version history of each note in Core's plugin storage (requires Notible 0.95.0, API 1.25) and uses it to find the common base. A conflict copy appears only when the same line, title or property changed on both sides, or when the order of versions cannot be determined; then the old rule applies: the newer version wins and the losing one is kept beside it. Update the plugin on each device separately.
+
+## 0.4.13: plugin data
+
+Snapshots now carry the records plugins keep in the workspace (for example ReportIt documents), so they reach your other computers. A computer that cannot take a record, for example because that plugin is over its space limit, skips it and reports how many it skipped; your notes still sync. Plugin data needs Notible 1.2.0 on both computers. On Notible 1.1 the plugin keeps syncing notes and ignores plugin data.

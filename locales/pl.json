@@ -1,5 +1,7 @@
 {
   "strings": {
+    "Skipped plugin data records: {count}": "Pominięte rekordy danych wtyczek: {count}",
+    "Free space in plugin data to sync the remaining records.": "Zwolnij miejsce w danych wtyczek, aby zsynchronizować pozostałe rekordy.",
     "Keep this workspace the same on your own computers through your Google Drive. Everything is encrypted on your computer first, so neither Notible nor Google can read it.": "Synchronizuj przestrzeń roboczą na swoich komputerach przez Dysk Google. Dane są szyfrowane na Twoim komputerze, więc ani Notible, ani Google nie mogą ich odczytać.",
     "Sync brought back '{title}': it was edited on {device} after you deleted it.": "Synchronizacja przywróciła „{title}”: po usunięciu była edytowana na urządzeniu {device}.",
     "Sync kept your edit to '{title}': it had been deleted on {device}.": "Synchronizacja zachowała Twoją zmianę w „{title}”: notatkę usunięto na urządzeniu {device}.",

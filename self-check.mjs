@@ -86,6 +86,12 @@ assert.equal(Object.getPrototypeOf(target), Object.prototype, "merging a cleaned
 
 // --- validation
 const clean = validateSnapshot(snapshot(), types);
+for (const pluginData of [new Array(200_001).fill(null), {bad:true}]) {
+  const valid = validateSnapshot(snapshot({pluginData}), types);
+  assert.equal(valid.objects.length, 1);
+  assert.equal(valid.pluginData.length, 0);
+  assert.equal(valid.pluginDataSkipped, Array.isArray(pluginData) ? pluginData.length : 1);
+}
 assert.equal(clean.objects.length, 1);
 assert.equal(clean.rejected.length, 0);
 

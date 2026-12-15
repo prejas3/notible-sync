@@ -277,6 +277,12 @@ export function validateSnapshot(snapshot, knownTypes) {
     if (count > cap) throw new Error(`Snapshot claims ${count} ${field} (limit ${cap}); refusing to apply.`);
   }
 
+  // Plugin metadata is optional. Refuse an oversized side list without
+  // refusing the notes or applying only a prefix of its tombstones.
+  const rawData = list(snapshot.pluginData);
+  const pluginData = rawData.length > LIMITS.tombstones ? [] : rawData;
+  const pluginDataSkipped = snapshot.pluginData != null && !Array.isArray(snapshot.pluginData)
+    ? 1 : rawData.length - pluginData.length;
   const types = knownTypes instanceof Set ? knownTypes : new Set(knownTypes ?? []);
   const objects = [];
   for (const object of list(snapshot.objects)) {
@@ -298,7 +304,7 @@ export function validateSnapshot(snapshot, knownTypes) {
   // neither, and a peer's panel shows what it has.
   const deviceName = isString(snapshot.deviceName) ? snapshot.deviceName.slice(0, 80) : "";
   const writtenAt = isTimestamp(snapshot.writtenAt) ? snapshot.writtenAt : null;
-  return { deviceId: snapshot.deviceId, deviceName, writtenAt, objects, relations, tombstones, relationTombstones, rejected, conflicts: readConflictDescriptors({ objects, conflicts: snapshot.conflicts }) };
+  return { deviceId: snapshot.deviceId, deviceName, writtenAt, objects, relations, tombstones, relationTombstones, pluginData, pluginDataSkipped, rejected, conflicts: readConflictDescriptors({ objects, conflicts: snapshot.conflicts }) };
 }
 
 function objectProblem(object, types) {
@@ -1789,7 +1795,7 @@ export async function pullPeer(lin, io, peer) {
   // apply transaction) any row whose updated_at moved since -- the user saved
   // in between -- and that row is retried next cycle against the new text.
   const expected = Object.fromEntries(objects.map((o) => [o.id, before.get(o.id)?.updated_at ?? null]));
-  const result = await io.apply({ objects, conflicts, relations: apply.relations, tombstones: apply.tombstones, relation_tombstones: apply.relationTombstones, expected });
+  const result = await io.apply({ objects, conflicts, relations: apply.relations, tombstones: apply.tombstones, relation_tombstones: apply.relationTombstones, ...(validated.pluginData?.length ? { plugin_data: validated.pluginData } : {}), expected });
   const stale = new Set(result.staleObjects ?? []);
 
   // Verify: Core's newest-wins may have kept a newer local row.
@@ -1865,6 +1871,7 @@ export async function pullPeer(lin, io, peer) {
   }
   return {
     applied: result.appliedObjects,
+    pluginDataRejected: result.pluginDataRejected ?? [],
     notes,
     events: events.map((e) => ({ ...e, device: validated.deviceName || "" })),
     conflicts: legacyPlan.conflicts + copies.length,
@@ -2449,6 +2456,10 @@ export class Sync {
             tables: this.context.storage.get(`tableBases:${validated.deviceId}`) ?? {},
           });
           pulled += result.applied;
+          const rejectedData = validated.pluginDataSkipped + result.pluginDataRejected.length;
+          if (rejectedData) notes.push(t("Skipped plugin data records: {count}", { count: rejectedData }));
+          const quota = result.pluginDataRejected.some(row => row.reason === "quota");
+          if (quota) notes.push(t("Free space in plugin data to sync the remaining records."));
           conflicts += result.conflicts;
           merged += result.merged;
           notes.push(...result.notes);
@@ -2458,7 +2469,7 @@ export class Sync {
           this.context.storage.set(`bases:${validated.deviceId}`, result.next.bases);
           this.context.storage.set(`tableBases:${validated.deviceId}`, result.next.tables);
           // Held back (open note) or lost to a newer local edit: offer again.
-          if (!deferred.length && !result.retry) this.seen.set(file.id, file.modifiedTime);
+          if (!deferred.length && !result.retry && !quota) this.seen.set(file.id, file.modifiedTime);
         } catch (error) {
           notes.push(`${file.name}: ${error.message}`);
         }
@@ -2476,6 +2487,7 @@ export class Sync {
         relations: fresh.relations,
         tombstones: fresh.tombstones,
         relationTombstones: fresh.relationTombstones,
+        pluginData: fresh.pluginData ?? [],
         ...lineage,
       };
       const digest = await digestOf({ deviceName, ...payload });
@@ -2967,7 +2979,7 @@ export default {
   manifest: {
     id: "notible.sync",
     name: "Notible Sync",
-    version: "0.4.12",
+    version: "0.4.13",
     apiVersion: "1.26",
     description: "Keep this workspace the same on your own computers through your Google Drive. Everything is encrypted on your computer first, so neither Notible nor Google can read it.",
     author: "Notible",
