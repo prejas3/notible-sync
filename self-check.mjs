@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import plugin, { Sync, SharedFolder, encodeKey, decodeKey, seal, unseal, safeParse, validateSnapshot, planApply, gunzip, mediaNamesIn, mediaNamesOf, mergeTableProps, mergeEmbeddedTables, nextBases, planConflicts, objectHash, pluralText, CHANGES_IN, MERGED, EDITED_BOTH, HELD_BACK } from "./main.js";
+import plugin, { migrationKey, verifyDestination, canInvite, protocolProblem, ServerRemote, Sync, SharedFolder, encodeKey, decodeKey, seal, unseal, safeParse, validateSnapshot, planApply, gunzip, mediaNamesIn, mediaNamesOf, mergeTableProps, mergeEmbeddedTables, nextBases, planConflicts, objectHash, pluralText, CHANGES_IN, MERGED, EDITED_BOTH, HELD_BACK } from "./main.js";
 // SYNC-MERGE-A (Hive #5): main.js carries a copy of plugins/shared/sync-merge.js.
 import { inlinedBlock, sourceBlock } from "../../scripts/sync-merge-inline.mjs";
 import { checkNotices } from "../shared/sync-notice.check.mjs";
@@ -18,6 +18,28 @@ assert.equal(
   "main.js is out of date: run node scripts/sync-merge-inline.mjs",
 );
 await import("../shared/sync-merge.check.mjs");
+
+// Server package versions never select a wire protocol.
+const baseline = { version: "0.1.0", clientVersion: "1.7.0", protocol: { min: 1, max: 1 } };
+assert.equal(protocolProblem(baseline), null);
+assert.equal(canInvite(baseline), false);
+assert.equal(canInvite({ ...baseline, version: "9.0.0", features: ["future"] }), false);
+assert.equal(canInvite({ ...baseline, features: ["future", "device-invite"] }), true);
+assert.equal(canInvite({ ...baseline, features: "device-invite" }), false);
+assert.equal(protocolProblem({ ...baseline, protocol: { min: 1, max: 3 } }), null);
+for (const [v, action] of [[0, "Update the server"], [2, "Update Notible"]]) {
+  const info = { ...baseline, protocol: { min: v, max: v } };
+  const error = protocolProblem(info);
+  assert.equal(error.code, "version");
+  for (const part of [action, baseline.version, baseline.clientVersion]) assert(error.message.includes(part));
+  const remote = new ServerRemote({
+    request: async () => ({ status: 426, clientVersion: baseline.clientVersion, data: btoa(JSON.stringify(info)) }),
+  }, { id: "fixture" });
+  await assert.rejects(remote.list(), { message: error.message });
+}
+const unrelated = new ServerRemote({ request: async () => ({ status: 426, data: "" }) }, {});
+await assert.rejects(unrelated.list(), (error) => !error.message.includes("Update"));
+assert(!protocolProblem({ protocol: { min: 3, max: 1 } }).message.includes("Update"));
 
 // --- identity
 // Core loads plugin.json, shows it to the user, then refuses the entry module
@@ -68,6 +90,49 @@ const tampered = Uint8Array.from(sealed);
 tampered[tampered.length - 1] ^= 1;
 await assert.rejects(unseal(key, tampered), /not written by a paired device/, "a flipped bit must be refused");
 
+// Migration must never silently replace the key or write to an unrelated vault.
+assert.equal(migrationKey(typed, encodeKey(raw), ""), encodeKey(raw));
+assert.equal(migrationKey(null, "", ""), undefined);
+assert.throws(() => migrationKey(encodeKey(key), typed, ""), /differs/);
+const occupied = { list: async () => [{ id: "snapshot" }], download: async () => sealed };
+await verifyDestination(occupied, encodeKey(key));
+await assert.rejects(verifyDestination(occupied, encodeKey(raw)), /already contains data/);
+await assert.rejects(verifyDestination(occupied), /already contains data/);
+const empty = { list: async () => [], mediaFolderId: async () => "media/" };
+// Both clients finish listing an empty vault before either conditional PUT.
+{
+  let claim, puts = 0;
+  const api = {
+    async request(id, method, path, data, revision) {
+      if (method === "GET" && path.startsWith("blobs?"))
+        return { status: 200, data: btoa('{"items":[]}') };
+      if (method === "GET") {
+        assert.equal(path, claim.path);
+        return { status: 200, data: claim.data };
+      }
+      assert.equal(method, "PUT");
+      assert.equal(revision, "*");
+      puts++;
+      if (claim) {
+        assert.equal(path, claim.path);
+        return { status: 412 };
+      }
+      claim = { path, data };
+      return { status: 200 };
+    },
+  };
+  const join = (id, supplied) => verifyDestination(new ServerRemote(api, { id, vault: "one" }), supplied, [], new Map());
+  const results = await Promise.allSettled([join("a"), join("b")]);
+  assert.equal(puts, 2);
+  const winners = results.filter(r => r.status === "fulfilled");
+  assert.equal(winners.length, 1);
+  assert.match(results.find(r => r.status === "rejected").reason.message, /already contains data/);
+  await assert.rejects(join("b", encodeKey(raw)), /already contains data/);
+  assert.equal(await join("b", winners[0].value), winners[0].value);
+}
+await assert.rejects(verifyDestination(empty, undefined, ["missing.png"]), /images/);
+await assert.rejects(verifyDestination({ ...empty, list: async prefix => prefix ? [{ id: "media" }] : [] }), /already contains data/);
+
 // --- dangerous keys are stripped
 // Asserting on Object.prototype here would pass with a plain JSON.parse too,
 // which makes it a test of nothing. What safeParse actually guarantees is
@@ -111,6 +176,33 @@ const mixed = validateSnapshot(snapshot({
 assert.deepEqual(mixed.objects.map((item) => item.id), ["ok"], "only the clean object may pass");
 assert.equal(mixed.rejected.length, 5, "every dropped object must be reported, not swallowed");
 assert.ok(mixed.rejected.some((line) => line.includes("unknown type")));
+
+// The final pre-migration run must retry a rejected, unchanged peer.
+{
+  const peer = await seal(key, snapshot({ objects: [object({ type: "missing.plugin" })] }));
+  let downloads = 0;
+  const sync = new Sync({
+    storage: new Map([["key", encodeKey(key)]]),
+    data: {
+      types: { list: async () => [{ name: "note" }] },
+      sync: {
+        export: async () => snapshot({ deviceId: "local", objects: [] }),
+        apply: async () => ({ applied: 0, pluginDataRejected: [] }),
+      },
+    },
+  });
+  sync.remote = {
+    list: async () => [{ id: "peer", name: "device-peer.json", modifiedTime: "same" }],
+    download: async () => { downloads++; return peer; },
+    upload: async () => {},
+  };
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const result = await sync.run();
+    assert.equal(downloads, attempt);
+    assert.equal(result.incomplete, true);
+    assert.match(result.notes.join(" "), /skipped 1 object/);
+  }
+}
 
 // Malformed relations and tombstones are dropped, never passed through: a
 // tombstone with a bad timestamp reaching sync_apply would delete an object.

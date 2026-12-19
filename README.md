@@ -1,5 +1,70 @@
 # Notible Sync
 
+## Choose a destination
+
+Google Drive remains the default. On Windows with folder support, open
+**Settings → Sync → Choose sync folder** and select the same parent folder
+on each computer. It can be a NAS share, USB disk or a folder replicated
+by Syncthing or Nextcloud. Notible creates a **Notible Sync** subfolder.
+Create a pairing key once and enter it on your other devices. The key stays
+on the devices. Only encrypted snapshots and media go into the exchange.
+
+The database stays local. If a drive goes offline, reconnect it and choose
+**Synchronise now**. Network notifications and exclusive creation depend
+on the filesystem. Sync also polls and ignores provider conflict copies.
+The exchange supports 64 MiB per file, 20,000 files and 1 GiB total.
+**Use Google Drive** switches back and leaves the folder contents in place.
+
+## Own server
+
+Run [Notible Server](https://github.com/prejas3/notible-server) yourself, then open
+**Settings → Sync → Use own server** on the first device.
+
+1. **Find on this network** lists servers announced over mDNS on the same
+   network. Otherwise type the address, for example
+   `https://notible.local:7443`.
+2. Enter a pairing code from the server's admin page (or
+   `notible-server device pair VAULT`) and choose **Check server**. A server
+   with its own certificate shows its SHA-256 fingerprint. Compare it with
+   the one on the admin page or in the server log, then **Pair this device**.
+   Notible asks once more and pins that certificate.
+3. Create the pairing key as usual. The key never goes to the server.
+
+Server and app versions are independent. Compatible v1 servers keep syncing
+even when an optional feature is missing. **Add a device** requires Notible
+Server 1.0 or later advertising `device-invite`. If the button is disabled,
+generate a code in the server panel and transfer the workspace key privately.
+Use **Check connection** after a server upgrade to refresh availability.
+
+To connect another device, choose **Add a device** on a paired one. It shows a QR
+code and a `notible://pair` link with the address, the fingerprint, a
+one-time code (10 minutes) and, after the `#`, the workspace key. Paste the
+link into **Use own server** on the new device. That device takes the key
+from the link, and the key is never sent to the server.
+
+- **Device credential**: Core keeps the device token, the pinned
+  fingerprint and an optional Cloudflare Access service token in Windows
+  Credential Manager. Plugins and the webview never see them.
+- **Status**: the panel shows the server, this device's name on it,
+  whether it is reachable, the last sync, changes waiting to be sent and
+  the certificate.
+- **Feed**: another device's upload starts a run within seconds through the
+  server's change feed. Offline, work goes on: the feed retries after 5 s,
+  doubling to 5 minutes, and sends what waited once the server answers.
+- **Certificate changed**: sync stops and says so. If the certificate was
+  renewed on purpose, **Pair again**. If the old one is back, **Check
+  connection**.
+- **Removed device**: a device revoked on the server says so and offers
+  **Pair again**. A new pairing starts a fresh change feed, which a restored
+  server needs.
+- **Disconnect** deletes this device's snapshot on the server and removes
+  the device while the server answers, then forgets the credential and
+  returns to Google Drive. Notes stay on the device. Moving between Drive, a
+  folder and a server uploads this device's workspace to the new
+  destination and leaves the old one as it was.
+
+## Google Drive
+
 > **Two sync plugins, two purposes.** This one (`notible.sync`) is the version
 > **with pairing**: the key never leaves your devices, and adding another
 > machine takes a deliberate step. The version **without pairing**
