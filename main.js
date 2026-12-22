@@ -648,6 +648,7 @@ export function mergeEmbeddedTables(baseContent, localContent, remoteContent, lo
  */
 export function planConflicts(remoteObjects, localById, bases, tableBases, copyLabel, now = Date.now()) {
   const objects = [];
+  const joinCopies = new Map();
   const notes = [];
   const events = []; // SYNC-NOTICE (Hive #11): where this device's change did not win
   let conflicts = 0;
@@ -684,6 +685,24 @@ export function planConflicts(remoteObjects, localById, bases, tableBases, copyL
     // Strictly newer than both, so Core's newest-wins takes it on every device.
     const stamp = Math.max(local.updated_at, remote.updated_at) + 1;
     const title = remote.title || local.title || "Untitled";
+
+    // Trash does not advance updated_at. Without a common base, keep the
+    // trashed original and preserve a distinct live version outside Trash.
+    if (!base && local.type === "note" && remote.type === "note"
+      && (local.trashed_at == null) !== (remote.trashed_at == null)) {
+      const trashed = local.trashed_at == null ? remote : local;
+      const live = trashed === local ? remote : local;
+      objects.push({ ...trashed, updated_at: stamp });
+      if (objectHash({ ...trashed, trashed_at: null }) !== objectHash(live)) {
+        const copy = joinCopy(live, "trash", localById);
+        if (copy) {
+          joinCopies.set(remote.id, copy);
+          objects.push(copy);
+          events.push({ kind: "copy", id: remote.id, title, copy: copy.title, copyId: copy.id, mine: live === local });
+        }
+      }
+      continue;
+    }
 
     // A stale base must not turn a trash-only change into a duplicate.
     if (objectHash({ ...local, trashed_at: null }) === objectHash({ ...remote, trashed_at: null })) {
@@ -748,7 +767,18 @@ export function planConflicts(remoteObjects, localById, bases, tableBases, copyL
     } else if (remote.trashed_at == null) events.push({ kind: "restored", id: remote.id, title });
     notes.push(`"${title}": edited on both devices; the other device's newer version kept, ${savedCopy ? (trashedEdit || remote.trashed_at != null ? "this device's saved as a conflict copy in trash" : "this device's saved as a conflict copy") : "this device's trashed version not copied"}.`);
   }
-  return { objects, notes, events, conflicts };
+  return { objects, notes, events, conflicts, joinCopies };
+}
+
+// Simultaneous first pulls must agree on one copy, including its title.
+function joinCopy(note, reason, localById) {
+  const hash = objectHash(note);
+  const copy = conflictCopy(note.id, note, [reason + hash, hash, "", note.updated_at], note.updated_at).object;
+  const existing = localById.get(copy.id);
+  if (!existing) return copy;
+  if (objectHash(existing) === objectHash(copy)) return null;
+  // The user edited the previous copy. Do not write over it.
+  return { ...copy, id: crypto.randomUUID() };
 }
 
 /** Next base for one peer: its objects as just read -- except the held-back
@@ -1633,9 +1663,41 @@ function shortTitle(title) {
   return shown.length > 80 ? `${shown.slice(0, 80).join("")}…` : shown.join("");
 }
 
+// A peer can receive and delete our note without ever publishing a live
+// version of it. Compare content, not lastPush time: a save can happen
+// between exporting the snapshot and completing its upload.
+const withoutTrash = note => note.trashed_at == null ? objectHash(note) : objectHash({ ...note, trashed_at: null });
+
+async function alreadyShared(io, bases, note) {
+  const hash = objectHash(note);
+  const liveHash = note.trashed_at == null ? hash : withoutTrash(note);
+  const matches = versions => versions[note.id] === hash || versions[note.id] === liveHash;
+  if (matches(bases)) return true;
+  // Keep the bases separate so each successful pull can replace its own.
+  io.sharedBases ??= new Map();
+  for (const peer of io.knownPeers ?? []) {
+    if (!io.sharedBases.has(peer)) io.sharedBases.set(peer, io.peerBases(peer) ?? {});
+  }
+  for (const versions of io.sharedBases.values()) if (matches(versions)) return true;
+  // Before the first exchange (including after a disconnect), even a
+  // snapshot we just uploaded is no evidence that another device saw it.
+  if (!io.knownPeers?.length) return false;
+  // Read the encrypted snapshot at most once per cycle, and only on a
+  // deletion that no peer base resolves. Works with pre-update profiles.
+  io.published ??= io.readPublished().then(rows => new Map(rows.map(row => [row.id, withoutTrash(row)])));
+  return (await io.published).get(note.id) === liveHash;
+}
+
 /** Pull one peer: decide per object (§3.3), apply, verify, write lineage, copies. */
 export async function pullPeer(lin, io, peer) {
   const { validated, apply, deferredIds, bases, tables } = peer;
+  // A failed peer must not make an unsent edit look published on retry.
+  // Reserve all affected ids before any part of the apply can fail.
+  const pending = io.pendingDeletions ??= new Set();
+  for (const { object_id: id, deleted_at } of apply.tombstones) {
+    const note = io.localById.get(id);
+    if (note?.type === "note" && note.updated_at <= deleted_at) pending.add(id);
+  }
   const aware = !lin.off && validated.lineageV === 1;
   const rejected = validated.lineageRejected ?? new Set();
   const remoteLin = (R) => {
@@ -1795,8 +1857,42 @@ export async function pullPeer(lin, io, peer) {
   // apply transaction) any row whose updated_at moved since -- the user saved
   // in between -- and that row is retried next cycle against the new text.
   const expected = Object.fromEntries(objects.map((o) => [o.id, before.get(o.id)?.updated_at ?? null]));
+  const saves = new Map();
+  for (const { object_id: id, deleted_at } of apply.tombstones) {
+    const note = io.localById.get(id);
+    if (note?.type !== "note" || note.updated_at > deleted_at) continue;
+    expected[id] = note.updated_at;
+    if (note.created_at === note.updated_at || await alreadyShared(io, bases, note)) continue;
+    const copy = joinCopy(note, "delete", io.localById);
+    if (copy) saves.set(id, copy);
+  }
+  const rows = [...legacyPlan.joinCopies.values(), ...saves.values()];
+  if (rows.length) {
+    await io.apply({
+      objects: rows, relations: [], tombstones: [], relation_tombstones: [],
+      expected: Object.fromEntries(rows.map(row => [row.id, null])),
+    });
+    const verified = await io.exportById(new Set(rows.map(row => row.id)));
+    for (const copy of rows) {
+      const got = verified.get(copy.id);
+      if (!got || objectHash(got) !== objectHash(copy)) {
+        // No destructive writes, no peer/base advancement. A retry can
+        // reuse any copies that did make it through the first batch.
+        return { applied: 0, pluginDataRejected: [], notes: [], events: [],
+          conflicts: 0, merged: 0, retry: true, copyFailed: true, next: { bases, tables } };
+      }
+      io.localById.set(copy.id, got);
+      if (Object.hasOwn(expected, copy.id)) expected[copy.id] = got.updated_at;
+    }
+    for (const [id, copy] of saves) {
+      events.push({ kind: "copy", id, title: io.localById.get(id).title, copy: copy.title, copyId: copy.id, mine: true });
+    }
+  }
   const result = await io.apply({ objects, conflicts, relations: apply.relations, tombstones: apply.tombstones, relation_tombstones: apply.relationTombstones, ...(validated.pluginData?.length ? { plugin_data: validated.pluginData } : {}), expected });
   const stale = new Set(result.staleObjects ?? []);
+  for (const { object_id } of apply.tombstones) {
+    if (!stale.has(object_id)) pending.delete(object_id);
+  }
 
   // Verify: Core's newest-wins may have kept a newer local row.
   const touched = new Set([...objects.map((o) => o.id), ...apply.tombstones.map((t) => t.object_id)]);
@@ -1869,25 +1965,28 @@ export async function pullPeer(lin, io, peer) {
     }
     await writeLineage(lin, ids, versions, purge, false, orphans);
   }
+  const next = nextBases(validated.objects, bases, tables, new Set([...deferredIds, ...retryIds]));
+  (io.sharedBases ??= new Map()).set(validated.deviceId, next.bases);
   return {
-    applied: result.appliedObjects,
+    applied: result.appliedObjects + rows.length,
     pluginDataRejected: result.pluginDataRejected ?? [],
     notes,
     events: events.map((e) => ({ ...e, device: validated.deviceName || "" })),
-    conflicts: legacyPlan.conflicts + copies.length,
+    conflicts: legacyPlan.conflicts + copies.length + saves.size,
     merged: merges,
     retry: retryIds.size > 0,
-    next: nextBases(validated.objects, bases, tables, new Set([...deferredIds, ...retryIds])),
+    next,
   };
 }
 
 /** Advance lineage for local edits and return the snapshot fields. */
-export async function pushLineage(lin, objects, deviceName) {
+export async function pushLineage(lin, objects, deviceName, held) {
   if (lin.off) return {};
   const by = deviceLabel(deviceName);
   const ids = [];
   const versions = [];
-  const live = new Set();
+  // Temporarily omitted notes still exist locally. Keep their history.
+  const live = new Set(held);
   for (const o of objects) {
     if (!storeable(o.id)) continue;
     live.add(o.id);
@@ -2937,7 +3036,7 @@ function serverSetup(sync, container, render) {
   selectMode(state.join ?? true);
   joining.onclick = () => selectMode(true);
   first.onclick = () => selectMode(false);
-  form.append(element("div", { className: "nsync-actions" }, [joining, first]), guide, element("p", { className: "nsync-hint", textContent: t("On first join, a trashed note may return. If another device permanently deleted a note, unsynced edits here may be lost.") }), element("p", { textContent: t("Back up this device first. Sync downloads the vault, merges by ID and uploads the result. Distinct items from both sides stay. For the same item, the newer edit wins and the older edit may become a conflict copy. Deletions sync too.") }));
+  form.append(element("div", { className: "nsync-actions" }, [joining, first]), guide, element("p", { className: "nsync-hint", textContent: t("Trashed notes stay in the Trash on first join. Sync saves unsent edits as conflict copies if a note is deleted. On first join or rejoining, notes deleted on one device may return as copies. This protection applies only to notes.") }), element("p", { textContent: t("Back up this device first. Sync downloads the vault, merges by ID and uploads the result. Distinct items from both sides stay. For the same item, the newer edit wins and the older edit may become a conflict copy. Deletions sync too.") }));
   const address = element("input", { id: "nsync-server-address", type: "text", placeholder: "https://notible.local:7443", value: state.origin ?? "", spellcheck: false, autocomplete: "off" });
   const code = element("input", { id: "nsync-server-code", type: "text", placeholder: t("Pairing code or notible://pair link"), value: state.code ?? "", spellcheck: false, autocomplete: "off" });
   const accessId = element("input", { id: "nsync-access-id", type: "text", placeholder: t("Client ID"), value: state.access?.id ?? "", spellcheck: false, autocomplete: "off" });
@@ -3307,7 +3406,7 @@ export class Sync {
     try {
       missing = await this.context.data.sync.media.missing(wanted);
     } catch (error) {
-      notes.push(`media: ${error.message}`);
+      notes.push(`media: ${error?.message || String(error)}`);
       return { pulled: 0, pushed: 0 };
     }
     const folder = await this.remote.mediaFolderId();
@@ -3327,7 +3426,7 @@ export class Sync {
         await this.context.data.sync.media.write(name, base64);
         pulled += 1;
       } catch (error) {
-        notes.push(`${name}: ${error.message}`);
+        notes.push(`${name}: ${error?.message || String(error)}`);
       }
     }
 
@@ -3349,7 +3448,7 @@ export class Sync {
       } catch (error) {
         // The likeliest cause by far: the user has not switched image
         // reading on. Say it once, not once per file.
-        notes.push(t("images not sent: {reason}", { reason: error.message }));
+        notes.push(t("images not sent: {reason}", { reason: error?.message || String(error) }));
         break;
       }
     }
@@ -3407,6 +3506,19 @@ export class Sync {
         deviceName: this.deviceName() || "",
         copyLabel,
         localById,
+        knownPeers: Object.keys(peers),
+        peerBases: id => this.context.storage.get("bases:" + id),
+        readPublished: async () => {
+          const own = files.find(file => file.name === mine);
+          if (!own) return [];
+          const bytes = await this.remote.download(own.id);
+          try {
+            const snapshot = validateSnapshot(await unseal(key, bytes), types);
+            if (snapshot.deviceId === local.deviceId) return snapshot.objects;
+          } catch { /* No readable evidence of a prior send. Repair on upload. */ }
+          this.pushedDigest = undefined;
+          return [];
+        },
         apply: (input) => this.context.data.sync.apply({ cursor: local.cursor, ...input }),
         exportById: async (ids) => new Map((await this.context.data.sync.export()).objects.filter((o) => ids.has(o.id)).map((o) => [o.id, o])),
       };
@@ -3451,6 +3563,7 @@ export class Sync {
             bases: this.context.storage.get(`bases:${validated.deviceId}`) ?? {},
             tables: this.context.storage.get(`tableBases:${validated.deviceId}`) ?? {},
           });
+          if (result.copyFailed) notes.push(t("Could not verify the conflict copy. The original note is still on this device."));
           pulled += result.applied;
           const rejectedData = validated.pluginDataSkipped + result.pluginDataRejected.length;
           if (rejectedData || deferred.length || result.retry) incomplete = true;
@@ -3473,14 +3586,19 @@ export class Sync {
           }
         } catch (error) {
           incomplete = true;
-          if (this.target?.moving) throw error;
-          notes.push(`${file.name}: ${error.message}`);
+          if (this.target?.moving && !io.pendingDeletions?.size) throw error;
+          notes.push(`${file.name}: ${error?.message || String(error)}`);
         }
       }
+      // Only a failed download of our own snapshot blocks replacing it.
+      // Propagate the original transport error instead of hiding its cause.
+      await io.published;
+      const held = io.pendingDeletions;
       this.context.storage.set("peers", peers);
 
       // Push last, so what we upload already includes anything just pulled.
-      const fresh = await this.context.data.sync.export();
+      const exported = await this.context.data.sync.export();
+      const fresh = held?.size ? { ...exported, objects: exported.objects.filter(row => !held.has(row.id)) } : exported;
       const beforeMedia = notes.length;
       const media = await this.syncMedia(fresh, key, notes);
       this.remote.checkActive?.();
@@ -3488,10 +3606,10 @@ export class Sync {
       if (this.target?.moving) {
         const wanted = mediaNamesOf(fresh.objects);
         if (wanted.length && (await this.context.data.sync.media.missing(wanted)).length) throw new Error(t("Not all images are available. Sync the original device and allow pasted image access in Settings → Plugins → Access, then retry."));
-        if (incomplete) throw new Error([t("First transfer incomplete. Review the sync details before adding another device."), ...notes].join(" "));
+        if (incomplete && !held?.size) throw new Error([t("First transfer incomplete. Review the sync details before adding another device."), ...notes].join(" "));
       }
       const deviceName = this.deviceName();
-      const lineage = await pushLineage(lin, fresh.objects, deviceName);
+      const lineage = await pushLineage(lin, fresh.objects, deviceName, held);
       const payload = {
         conflicts: fresh.conflicts ?? [],
         objects: fresh.objects,
@@ -3512,6 +3630,7 @@ export class Sync {
         this.pushedDigest = digest;
         this.context.storage.set("lastPush", Date.now());
       }
+      if (held?.size) throw new Error([t("A local note was held back. Try synchronising again."), ...notes].join(" "));
 
       if (this.target?.moving) {
         this.target.moving = false;
@@ -3865,7 +3984,7 @@ function mountPanel(sync, container) {
           await sync.remote.signIn();
           render();
         } catch (error) {
-          hint.textContent = error.message;
+          hint.textContent = error?.message || String(error);
         } finally {
           button.disabled = false;
           if (hint.textContent === t("Finish signing in in your browser, then come back here.")) hint.textContent = original;
@@ -3911,7 +4030,7 @@ function mountPanel(sync, container) {
       error.setAttribute("role", "alert");
       create.onclick = () => { sync.createKey(); render(); };
       use.onclick = () => {
-        try { sync.usePairingKey(input.value); render(); } catch (problem) { error.textContent = problem.message; }
+        try { sync.usePairingKey(input.value); render(); } catch (problem) { error.textContent = problem?.message || String(problem); }
       };
       pairing.append(
         label,
@@ -4037,7 +4156,7 @@ export default {
   manifest: {
     id: "notible.sync",
     name: "Notible Sync",
-    version: "0.5.1",
+    version: "0.5.2",
     apiVersion: "1.26",
     description: "Keep this workspace the same on your own computers through your Google Drive. Everything is encrypted on your computer first, so neither Notible nor Google can read it.",
     author: "Notible",
@@ -4157,11 +4276,11 @@ export default {
           if (!active()) return;
           failures += 1;
           if (!remote.signedIn()) {
-            sync.setStatus("error", error.message);
+            sync.setStatus("error", error?.message || String(error));
             return;
           }
           const ms = Math.min(300_000, 5000 * 2 ** Math.min(failures - 1, 6));
-          if (sync.status.state !== "busy") sync.setStatus("error", `${error.message} ${t("Next try in {seconds} s.", { seconds: Math.round(ms / 1000) })}`);
+          if (sync.status.state !== "busy") sync.setStatus("error", `${error?.message || String(error)} ${t("Next try in {seconds} s.", { seconds: Math.round(ms / 1000) })}`);
           await pause(ms);
         }
       }
