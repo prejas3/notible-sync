@@ -6,7 +6,7 @@ Google Drive remains the default. On Windows with folder support, open
 **Settings → Sync → Choose sync folder** and select the same parent folder
 on each computer. It can be a NAS share, USB disk or a folder replicated
 by Syncthing or Nextcloud. Notible creates a **Notible Sync** subfolder.
-Create a pairing key once and enter it on your other devices. The key stays
+Create a workspace key once and enter it on your other devices. The key stays
 on the devices. Only encrypted snapshots and media go into the exchange.
 
 The database stays local. If a drive goes offline, reconnect it and choose
@@ -28,7 +28,11 @@ Run [Notible Server](https://github.com/prejas3/notible-server) yourself, then o
    with its own certificate shows its SHA-256 fingerprint. Compare it with
    the one on the admin page or in the server log, then **Pair this device**.
    Notible asks once more and pins that certificate.
-3. Create the pairing key as usual. The key never goes to the server.
+3. Save the workspace key created for an empty vault. The key never goes to the server.
+
+Choose **Join an existing vault**. On the connected device open **Settings → Sync → Own server → Add a device**. Paste the private link on the new device. For manual entry use the server address, an eight-character pairing code and the 52-character **Workspace key**. Dashes and case are optional. Use **Show key** in private to check it. A correctly formatted but wrong key can use up the code. Request another code after correcting the key.
+
+Back up both devices before pairing. Sync downloads the vault, merges by ID and uploads the result. Distinct items stay, even if they share a title. For overlapping edits the newer version wins and the older may become a conflict copy. Deletions travel too. On first join, a trashed note may return. If another device permanently deleted a note, unsynced edits here may be lost.
 
 Server and app versions are independent. Compatible v1 servers keep syncing
 even when an optional feature is missing. **Add a device** requires Notible

@@ -91,13 +91,39 @@ tampered[tampered.length - 1] ^= 1;
 await assert.rejects(unseal(key, tampered), /not written by a paired device/, "a flipped bit must be refused");
 
 // Migration must never silently replace the key or write to an unrelated vault.
+for (const committed of [false, true]) {
+  const storage = new Map([["key", "new"], ["keyChange", { id: "next", previous: "old" }]]);
+  if (committed) storage.set("syncServer", { kind: "server", id: "next" });
+  new Sync({ storage, data: { sync: { server: {} } } });
+  assert.equal(storage.get("key"), committed ? "new" : "old");
+  assert.equal(storage.has("keyChange"), false);
+}
 assert.equal(migrationKey(typed, encodeKey(raw), ""), encodeKey(raw));
 assert.equal(migrationKey(null, "", ""), undefined);
 assert.throws(() => migrationKey(encodeKey(key), typed, ""), /differs/);
+assert.throws(() => migrationKey(null, "", typed.slice(1)), /52/);
 const occupied = { list: async () => [{ id: "snapshot" }], download: async () => sealed };
 await verifyDestination(occupied, encodeKey(key));
-await assert.rejects(verifyDestination(occupied, encodeKey(raw)), /already contains data/);
-await assert.rejects(verifyDestination(occupied), /already contains data/);
+await assert.rejects(verifyDestination(occupied, encodeKey(raw)), /does not match/);
+await assert.rejects(verifyDestination(occupied), /key is missing/);
+// Joining must fail before changing the local selection, even after a
+// successful first download. Exercise only the existing read-only preflight.
+{
+  const local = new Map([["syncFolder", "original"], ["key", encodeKey(key)]]);
+  const before = [...local];
+  const remote = {
+    ...occupied,
+    list: async () => [{ id: "first" }, { id: "second" }],
+    download: async id => {
+      if (id === "second") throw new Error("connection interrupted");
+      return sealed;
+    },
+  };
+  await assert.rejects(verifyDestination(remote, encodeKey(key), [], local), /connection interrupted/);
+  assert.deepEqual([...local], before);
+  await assert.rejects(verifyDestination(remote, encodeKey(raw), [], local), /does not match/);
+  assert.deepEqual([...local], before);
+}
 const empty = { list: async () => [], mediaFolderId: async () => "media/" };
 // Both clients finish listing an empty vault before either conditional PUT.
 {
@@ -127,7 +153,7 @@ const empty = { list: async () => [], mediaFolderId: async () => "media/" };
   const winners = results.filter(r => r.status === "fulfilled");
   assert.equal(winners.length, 1);
   assert.match(results.find(r => r.status === "rejected").reason.message, /already contains data/);
-  await assert.rejects(join("b", encodeKey(raw)), /already contains data/);
+  await assert.rejects(join("b", encodeKey(raw)), /does not match/);
   assert.equal(await join("b", winners[0].value), winners[0].value);
 }
 await assert.rejects(verifyDestination(empty, undefined, ["missing.png"]), /images/);
