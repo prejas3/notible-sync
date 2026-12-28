@@ -32,6 +32,8 @@ let t = (key, values) => (values ? key.replace(/\{(\w+)\}/g, (whole, name) => (n
 const FOLDER_NAME = "Notible Sync";
 
 const SNAPSHOT_VERSION = 1;
+const SIMPLE = false;
+const PLUGIN_ID = "notible.sync";
 const DEFAULT_INTERVAL_MINUTES = 15;
 /** Refuse a peer object whose fields are absurd rather than writing it. */
 const LIMITS = {
@@ -125,7 +127,7 @@ export function decodeKey(text) {
   const out = [];
   for (const character of clean) {
     const index = ALPHABET.indexOf(character);
-    if (index < 0) throw new Error(t("The workspace key contains an invalid character."));
+    if (index < 0) throw new Error(t("The encryption key contains an invalid character."));
     value = (value << 5) | index;
     bits += 5;
     if (bits >= 8) {
@@ -133,7 +135,7 @@ export function decodeKey(text) {
       bits -= 8;
     }
   }
-  if (out.length !== 32) throw new Error(t("The workspace key must decode to 32 bytes."));
+  if (out.length !== 32) throw new Error(t("The encryption key must decode to 32 bytes."));
   return new Uint8Array(out);
 }
 
@@ -180,7 +182,7 @@ export async function unseal(keyBytes, bytes) {
   } catch {
     // Wrong key and tampering are indistinguishable here, and should be:
     // both mean "do not write this to the database".
-    throw new Error(t("This snapshot was not written by a paired device, or the workspace key is wrong."));
+    throw new Error(t("This file was not written by one of your devices, or the encryption key is wrong."));
   }
   return safeParse(dec.decode(await gunzip(plain)));
 }
@@ -284,9 +286,11 @@ export function validateSnapshot(snapshot, knownTypes) {
   const pluginDataSkipped = snapshot.pluginData != null && !Array.isArray(snapshot.pluginData)
     ? 1 : rawData.length - pluginData.length;
   const types = knownTypes instanceof Set ? knownTypes : new Set(knownTypes ?? []);
+  const waiting = [];
   const objects = [];
   for (const object of list(snapshot.objects)) {
     const bad = objectProblem(object, types);
+    if (bad?.startsWith("unknown type")) waiting.push(object);
     if (bad) rejected.push(`${isString(object?.id) ? object.id : "<no id>"}: ${bad}`);
     else objects.push(object);
   }
@@ -304,7 +308,7 @@ export function validateSnapshot(snapshot, knownTypes) {
   // neither, and a peer's panel shows what it has.
   const deviceName = isString(snapshot.deviceName) ? snapshot.deviceName.slice(0, 80) : "";
   const writtenAt = isTimestamp(snapshot.writtenAt) ? snapshot.writtenAt : null;
-  return { deviceId: snapshot.deviceId, deviceName, writtenAt, objects, relations, tombstones, relationTombstones, pluginData, pluginDataSkipped, rejected, conflicts: readConflictDescriptors({ objects, conflicts: snapshot.conflicts }) };
+  return { deviceId: snapshot.deviceId, deviceName, writtenAt, objects, relations, tombstones, relationTombstones, pluginData, pluginDataSkipped, rejected, waiting, conflicts: readConflictDescriptors({ objects, conflicts: snapshot.conflicts }) };
 }
 
 function objectProblem(object, types) {
@@ -646,7 +650,14 @@ export function mergeEmbeddedTables(baseContent, localContent, remoteContent, lo
  * to apply -- merged tables and conflict copies included -- plus a status
  * note per conflict.
  */
-export function planConflicts(remoteObjects, localById, bases, tableBases, copyLabel, now = Date.now()) {
+function parentIds(localById, remoteObjects) {
+  const parents = new Set();
+  for (const row of localById.values()) if (row.parent_id) parents.add(row.parent_id);
+  for (const row of remoteObjects) if (row.parent_id) parents.add(row.parent_id);
+  return parents;
+}
+
+export function planConflicts(remoteObjects, localById, bases, tableBases, copyLabel, now = Date.now(), parents = parentIds(localById, remoteObjects)) {
   const objects = [];
   const joinCopies = new Map();
   const notes = [];
@@ -688,13 +699,13 @@ export function planConflicts(remoteObjects, localById, bases, tableBases, copyL
 
     // Trash does not advance updated_at. Without a common base, keep the
     // trashed original and preserve a distinct live version outside Trash.
-    if (!base && local.type === "note" && remote.type === "note"
+    if (!base && local.type === remote.type
       && (local.trashed_at == null) !== (remote.trashed_at == null)) {
       const trashed = local.trashed_at == null ? remote : local;
       const live = trashed === local ? remote : local;
       objects.push({ ...trashed, updated_at: stamp });
       if (objectHash({ ...trashed, trashed_at: null }) !== objectHash(live)) {
-        const copy = joinCopy(live, "trash", localById);
+        const copy = joinCopy(live, "trash", localById, parents);
         if (copy) {
           joinCopies.set(remote.id, copy);
           objects.push(copy);
@@ -771,9 +782,15 @@ export function planConflicts(remoteObjects, localById, bases, tableBases, copyL
 }
 
 // Simultaneous first pulls must agree on one copy, including its title.
-function joinCopy(note, reason, localById) {
+// Preserve a typed row, never duplicate edges or reparent children. Keep
+// containers and unfamiliar plugin records out of the active workspace.
+const standaloneTypes = new Set(["note", "task", "issue", "project", "whiteboard", "table"]);
+function joinCopy(note, reason, localById, parents) {
   const hash = objectHash(note);
   const copy = conflictCopy(note.id, note, [reason + hash, hash, "", note.updated_at], note.updated_at).object;
+  if (!standaloneTypes.has(note.type) || parents.has(note.id)) {
+    copy.trashed_at = Math.max(1, note.updated_at);
+  }
   const existing = localById.get(copy.id);
   if (!existing) return copy;
   if (objectHash(existing) === objectHash(copy)) return null;
@@ -1456,7 +1473,21 @@ export function readLineage(snapshot) {
       if (ok.length) receipts.set(id, ok);
     }
   }
-  return { lineageV: 1, lineage, lineageRejected, receipts };
+  const gone = new Map();
+  if (snapshot.gone && typeof snapshot.gone === "object" && !Array.isArray(snapshot.gone)) {
+    for (const id of Object.keys(snapshot.gone).slice(0, LIMIT_GONE_IDS)) {
+      const list = storeable(id) && Array.isArray(snapshot.gone[id]) && goneHashes(snapshot.gone[id]);
+      if (list) gone.set(id, list);
+    }
+  }
+  return { lineageV: 1, lineage, lineageRejected, receipts, gone };
+}
+/** A valid `gone` list, from a snapshot or (as text) from our store; else null. */
+function goneHashes(value) {
+  try {
+    const list = typeof value === "string" ? JSON.parse(value) : value;
+    return Array.isArray(list) && list.length && list.length <= GONE_HASHES && list.every((h) => typeof h === "string" && VH.test(h)) ? list : null;
+  } catch { return null; }
 }
 
 // SYNC-NOTICE fix (Hive #16, F4): a device whose published edit lost in a peer's
@@ -1556,6 +1587,8 @@ async function lineageOff(lin) {
   lin.off = true;
   lin.lin.clear();
   lin.pending.clear();
+  lin.gone.clear();
+  lin.goneNew.clear();
   try { await resetLineage(lin.store); await markReseed(lin.store); } catch { /* the store is what failed */ }
 }
 
@@ -1590,7 +1623,11 @@ async function writeLineage(lin, ids, versions, purge, gc, orphans = []) {
     for (const e of rec.l.slice(1)) if (rec.h.has(e[0]) && keep.size < (rec.h.has(rec.l[0][0]) ? 3 : 2)) keep.add(e[0]);
     for (const vid of rec.h) if (!keep.has(vid)) { rec.h.delete(vid); drop.push(`v:${id}:${vid}`); }
   }
+  for (const id of purge) noteGone(lin, id, (lin.lin.get(id)?.l ?? []).map((e) => e[1]));
   try {
+    // First: once a purge is through, nothing else knows what was here.
+    await inBatches([...lin.goneNew], (batch) => lin.store.setMany(batch.map((id) => [`gone:${id}`, JSON.stringify(lin.gone.get(id))])));
+    lin.goneNew.clear();
     await inBatches([...new Set(ids)].filter((id) => lin.lin.has(id)), (batch) =>
       lin.store.setMany(batch.map((id) => { const r = lin.lin.get(id); return [`lin:${id}`, JSON.stringify({ l: r.l, h: [...r.h], ...(r.r?.length ? { r: r.r } : {}), ...(r.m ? { m: r.m } : {}) })]; })));
     for (const id of purge) {
@@ -1617,8 +1654,12 @@ const parseRecord = (text) => {
 
 /** Load lineage once per plugin start; seed it on first use or after a wipe. */
 export async function openLineage(store, objects) {
-  const lin = { store, lin: new Map(), off: false, pending: new Set() };
+  const lin = { store, lin: new Map(), off: false, pending: new Set(), gone: new Map(), goneNew: new Set() };
   try {
+    // Kept when lineage is reset: it is about items that are not here any more.
+    const gone = await store.keys("gone:");
+    const lists = gone.length ? await store.getMany(gone) : [];
+    gone.forEach((k, i) => { const l = goneHashes(lists[i]); if (l) lin.gone.set(k.slice(5), l); });
     const keys = await store.keys("lin:");
     const values = keys.length ? await store.getMany(keys) : [];
     keys.forEach((k, i) => { const r = parseRecord(values[i]); if (r) lin.lin.set(k.slice(4), r); });
@@ -1663,40 +1704,133 @@ function shortTitle(title) {
   return shown.length > 80 ? `${shown.slice(0, 80).join("")}…` : shown.join("");
 }
 
-// A peer can receive and delete our note without ever publishing a live
-// version of it. Compare content, not lastPush time: a save can happen
-// between exporting the snapshot and completing its upload.
+// NO-508: what a device knew of an item it no longer has: the content hashes
+// from its lineage, kept beside the tombstone and sent as `gone`. A deletion
+// says nothing about the text it was made against; this does. Optional in the
+// format: older versions neither send nor read it.
+const GONE_HASHES = 16;
+const LIMIT_GONE_IDS = 5_000;
+function noteGone(lin, id, hashes) {
+  if (!storeable(id)) return;
+  const had = lin.gone.get(id) ?? [];
+  const next = [...new Set([...hashes, ...had])].slice(0, GONE_HASHES);
+  if (next.length === had.length && next.every((h) => had.includes(h))) return;
+  lin.gone.set(id, next);
+  lin.goneNew.add(id);
+}
+
 const withoutTrash = note => note.trashed_at == null ? objectHash(note) : objectHash({ ...note, trashed_at: null });
 
-async function alreadyShared(io, bases, note) {
-  const hash = objectHash(note);
-  const liveHash = note.trashed_at == null ? hash : withoutTrash(note);
-  const matches = versions => versions[note.id] === hash || versions[note.id] === liveHash;
-  if (matches(bases)) return true;
-  // Keep the bases separate so each successful pull can replace its own.
-  io.sharedBases ??= new Map();
-  for (const peer of io.knownPeers ?? []) {
-    if (!io.sharedBases.has(peer)) io.sharedBases.set(peer, io.peerBases(peer) ?? {});
+/**
+ * NO-508: did the device that deleted `note` have this version of it? Our own
+ * upload is no answer: it shows what we sent, not what anyone took. Nor is a
+ * third device that has it. Without proof the version is kept as a copy.
+ */
+function deleterHad(io, validated, bases, note) {
+  return goneProof(validated, bases, note) ?? !(io.listMoved || unseenBy(io, validated.deviceId, note));
+}
+
+/** true or false when this snapshot settles it; null when it may only pass on another device's deletion. */
+function goneProof(validated, bases, note) {
+  const { id } = note;
+  const versions = [objectHash(note), withoutTrash(note)];
+  const known = validated.gone?.get(id);
+  if (known?.some((h) => versions.includes(h))) return true;
+  if (!versions.includes(bases[id])) return false;
+  // This peer had it. A current version that passes a deletion on has kept a
+  // copy of what its deleter didn't know, so having it is enough.
+  if (known) return true;
+  // An older version passes a deletion on without that.
+  return null;
+}
+
+/**
+ * May a device we haven't read to the end have deleted `note` without this
+ * version? It is cleared only by a last read snapshot that had the version. No
+ * base (a new device, "Start over", another place) proves nothing.
+ *
+ * Accepted limits of a deletion passed on by a released version (0.5.2, Simple
+ * 0.5.16), which doesn't say who made it. An edit can still be lost when
+ * - the deleter was never met here and its file is gone already, or
+ * - a device missing for over a day came back, deleted and left between two syncs.
+ * Nothing in the files shows either; a copy for every such deletion would be
+ * the only cure. Updating Sync on that device ends both.
+ */
+function unseenBy(io, sender, note) {
+  const versions = [objectHash(note), withoutTrash(note)];
+  return io.unread(note).some((peer) => peer !== sender && (peer === null || !versions.includes(io.peerBases(peer)?.[note.id])));
+}
+
+/** The items here that this snapshot deletes without settling whether the deleter had them. */
+function unsettled(io, validated, bases) {
+  return (validated.tombstones ?? []).flatMap(({ object_id: id, deleted_at }) => {
+    const note = io.localById.get(id);
+    return note && note.updated_at <= deleted_at && note.created_at !== note.updated_at && goneProof(validated, bases, note) === null ? [note] : [];
+  });
+}
+
+/** Is it worth reading the other files first? One of them may settle a deletion that this snapshot can't. */
+export function othersFirst(io, validated, bases) {
+  return unsettled(io, validated, bases).some((note) => unseenBy(io, validated.deviceId, note));
+}
+
+/**
+ * NO-508: must this snapshot wait for the next sync? The files were listed
+ * before it was downloaded. The deleter may have sent its deletion in between,
+ * and this snapshot passes it on, while the deleter's file still looks read.
+ * So before an edit goes on that ground, the files are listed again: the
+ * deleter's change came before this snapshot, so it shows. `file`: this
+ * snapshot's; `listed`: the other devices' files as this sync knows them;
+ * `list`: lists them again; `waited`: ids of the files that waited last time.
+ * One wait only: if the list moved again, the edits are kept as copies.
+ */
+export async function mustWait(io, validated, bases, file, listed, list, waited) {
+  io.listMoved = false;
+  const again = waited.delete(file.id);
+  if (!unsettled(io, validated, bases).some((note) => !unseenBy(io, validated.deviceId, note))) return false;
+  const versions = (files) => JSON.stringify(files.filter((f) => f.id !== file.id).map((f) => [f.id, f.modifiedTime ?? null]).sort((x, y) => (x[0] < y[0] ? -1 : 1)));
+  const now = await list().catch(() => null);
+  if (now && versions(now) === versions(listed)) return false;
+  if (again) { io.listMoved = true; return false; }
+  waited.add(file.id);
+  return true;
+}
+
+/**
+ * For `io.unread`: the devices whose newest file this device hasn't taken in to
+ * the end, null for a file of nobody we know. `files`: the other devices' files
+ * as listed; `seen`: file id -> version read since the start.
+ * A device whose file is missing counts too: its deletion may have been read by
+ * others before it left. But a version written more than a day (CLOCK_SKEW)
+ * after we first missed the file can't be what it deleted; otherwise every
+ * retired computer would cost a copy for ever.
+ */
+export function unreadDevices(files, peers, seen) {
+  const owner = new Map(Object.entries(peers).map(([id, peer]) => [peer.file, id]));
+  const listed = new Set(files.map((file) => file.id));
+  for (const peer of Object.values(peers)) {
+    if (listed.has(peer.file)) delete peer.missing; else peer.missing ??= Date.now();
   }
-  for (const versions of io.sharedBases.values()) if (matches(versions)) return true;
-  // Before the first exchange (including after a disconnect), even a
-  // snapshot we just uploaded is no evidence that another device saw it.
-  if (!io.knownPeers?.length) return false;
-  // Read the encrypted snapshot at most once per cycle, and only on a
-  // deletion that no peer base resolves. Works with pre-update profiles.
-  io.published ??= io.readPublished().then(rows => new Map(rows.map(row => [row.id, withoutTrash(row)])));
-  return (await io.published).get(note.id) === liveHash;
+  return (note) => {
+    for (const [id, peer] of Object.entries(peers)) owner.set(peer.file, id);
+    const unread = files.filter((file) => {
+      const version = file.modifiedTime;
+      return !version || (seen.get(file.id) !== version && peers[owner.get(file.id)]?.version !== version);
+    }).map((file) => owner.get(file.id) ?? null);
+    const away = Object.keys(peers).filter((id) => peers[id].missing != null && note.updated_at <= peers[id].missing + 86_400_000);
+    return [...unread, ...away];
+  };
 }
 
 /** Pull one peer: decide per object (§3.3), apply, verify, write lineage, copies. */
 export async function pullPeer(lin, io, peer) {
   const { validated, apply, deferredIds, bases, tables } = peer;
-  // A failed peer must not make an unsent edit look published on retry.
-  // Reserve all affected ids before any part of the apply can fail.
+  // Don't send items a failed apply left undecided. Reserve all affected ids
+  // before any part of the apply can fail.
   const pending = io.pendingDeletions ??= new Set();
   for (const { object_id: id, deleted_at } of apply.tombstones) {
     const note = io.localById.get(id);
-    if (note?.type === "note" && note.updated_at <= deleted_at) pending.add(id);
+    if (note && note.updated_at <= deleted_at) pending.add(id);
   }
   const aware = !lin.off && validated.lineageV === 1;
   const rejected = validated.lineageRejected ?? new Set();
@@ -1822,7 +1956,8 @@ export async function pullPeer(lin, io, peer) {
     merges++;
   }
 
-  const legacyPlan = planConflicts(legacy, io.localById, bases, tables, io.copyLabel);
+  const parents = parentIds(io.localById, apply.objects);
+  const legacyPlan = planConflicts(legacy, io.localById, bases, tables, io.copyLabel, Date.now(), parents);
   notes.push(...legacyPlan.notes);
   events.push(...legacyPlan.events);
   // SYNC-MERGE-A (Hive #5), fix round 1 (F-D/F-E): conflict copies ride in
@@ -1858,12 +1993,14 @@ export async function pullPeer(lin, io, peer) {
   // in between -- and that row is retried next cycle against the new text.
   const expected = Object.fromEntries(objects.map((o) => [o.id, before.get(o.id)?.updated_at ?? null]));
   const saves = new Map();
+  const deleting = new Map(); // id -> hash of the row this deletion takes away here
   for (const { object_id: id, deleted_at } of apply.tombstones) {
     const note = io.localById.get(id);
-    if (note?.type !== "note" || note.updated_at > deleted_at) continue;
+    if (!note || note.updated_at > deleted_at) continue;
     expected[id] = note.updated_at;
-    if (note.created_at === note.updated_at || await alreadyShared(io, bases, note)) continue;
-    const copy = joinCopy(note, "delete", io.localById);
+    deleting.set(id, objectHash(note));
+    if (note.created_at === note.updated_at || deleterHad(io, validated, bases, note)) continue;
+    const copy = joinCopy(note, "delete", io.localById, parents);
     if (copy) saves.set(id, copy);
   }
   const rows = [...legacyPlan.joinCopies.values(), ...saves.values()];
@@ -1936,6 +2073,13 @@ export async function pullPeer(lin, io, peer) {
     for (const [e, o] of p.held) versions.push([p.object.id, e, o]);
   }
   if (!lin.off) {
+    // Whoever reads this deletion from us needs to know what we and the
+    // deleting device had (NO-508).
+    for (const { object_id: id } of apply.tombstones) {
+      if (after.has(id) || !(deleting.has(id) || !lin.gone.has(id))) continue;
+      const hashes = [...(deleting.has(id) ? [deleting.get(id)] : []), ...(validated.gone?.get(id) ?? [])];
+      if (hashes.length) noteGone(lin, id, hashes);
+    }
     for (const [id, next, hold, said] of lineageOnly) {
       tell(said);
       const rec = lin.lin.get(id);
@@ -1966,7 +2110,6 @@ export async function pullPeer(lin, io, peer) {
     await writeLineage(lin, ids, versions, purge, false, orphans);
   }
   const next = nextBases(validated.objects, bases, tables, new Set([...deferredIds, ...retryIds]));
-  (io.sharedBases ??= new Map()).set(validated.deviceId, next.bases);
   return {
     applied: result.appliedObjects + rows.length,
     pluginDataRejected: result.pluginDataRejected ?? [],
@@ -1979,8 +2122,18 @@ export async function pullPeer(lin, io, peer) {
   };
 }
 
+/** `gone` for the snapshot: the newest deletions. Forgets those without a tombstone. */
+async function currentGone(lin, tombstones) {
+  const kept = new Set([...tombstones].sort((a, b) => b.deleted_at - a.deleted_at).slice(0, LIMIT_GONE_IDS).map((x) => x.object_id));
+  const drop = [...lin.gone.keys()].filter((id) => !kept.has(id));
+  for (const id of drop) lin.gone.delete(id);
+  try { await inBatches(drop, (batch) => lin.store.deleteMany(batch.map((id) => `gone:${id}`))); } catch { /* costs space only */ }
+  // In a fixed order: the same content must give the same digest.
+  return lin.gone.size ? Object.fromEntries([...lin.gone].sort(([a], [b]) => (a < b ? -1 : 1))) : null;
+}
+
 /** Advance lineage for local edits and return the snapshot fields. */
-export async function pushLineage(lin, objects, deviceName, held) {
+export async function pushLineage(lin, objects, deviceName, held, tombstones = []) {
   if (lin.off) return {};
   const by = deviceLabel(deviceName);
   const ids = [];
@@ -2003,6 +2156,7 @@ export async function pushLineage(lin, objects, deviceName, held) {
   const purge = [...lin.lin.keys()].filter((id) => !live.has(id));
   await writeLineage(lin, ids, versions, purge, true);
   if (lin.off) return {};
+  const gone = await currentGone(lin, tombstones);
   const devices = [""];
   const index = new Map([["", 0]]);
   const at = (name) => {
@@ -2019,7 +2173,7 @@ export async function pushLineage(lin, objects, deviceName, held) {
     // SYNC-NOTICE fix round 2 (Hive #16, R2-5): the same cap readLineage applies, so nothing is cut unseen.
     if (r.length && sent++ < LIMIT_RECEIPT_IDS) receipts[o.id] = r;
   }
-  return { lineageV: 1, devices, lineage, ...(Object.keys(receipts).length ? { receipts } : {}) };
+  return { lineageV: 1, devices, lineage, ...(Object.keys(receipts).length ? { receipts } : {}), ...(gone ? { gone } : {}) };
 }
 
 // ---------------------------------------------------------------- notices
@@ -2159,17 +2313,18 @@ class Google {
     try {
       granted = await this.oauth.google.accessToken(PROVIDER, refresh);
     } catch (error) {
-      // A refresh token that Google will not honour is not a transient
-      // failure — it never recovers. Keeping it means the panel says
-      // "connected" and every cycle fails, with no button that fixes it.
-      //
-      // The case that made this necessary: upgrading from a version that
-      // used the device flow. That token was issued to a DIFFERENT OAuth
-      // client, so the new one cannot refresh it. Same for a grant the user
-      // revoked in their Google account.
-      this.storage.delete("refreshToken");
+      // Only Core can distinguish Google's OAuth refusal from a proxy,
+      // timeout or server error. Older Core errors are ambiguous.
+      const refusal = /^Google refresh refused: (invalid_grant|invalid_client)$/.exec(String(error?.message ?? error));
+      if (!refusal || this.refreshToken !== refresh) {
+        const problem = new Error(t("Could not reach Google Drive. You’re still signed in. Automatic sync will retry when enabled."));
+        this.accessToken = null;
+        problem.retryDrive = this;
+        throw problem;
+      }
+      await savePairing(this.storage, { refreshToken: undefined });
       this.accessToken = null;
-      throw new Error(t("Google would not renew this device's access, so it has been signed out. Sign in again. ({reason})", { reason: error.message || error }));
+      throw new Error(t("Google would not renew this device's access, so it has been signed out. Sign in again. ({reason})", { reason: refusal[1] }));
     }
     this.accessToken = granted.accessToken;
     this.expiresAt = Date.now() + (granted.expiresIn || 3600) * 1000;
@@ -2181,21 +2336,18 @@ class Google {
     // socket open for three minutes and gives up after that.
     const granted = await this.oauth.google.signIn(PROVIDER);
     if (!granted.refreshToken) throw new Error("Google did not return a refresh token.");
-    this.storage.set("refreshToken", granted.refreshToken);
-    this.storage.delete("drivePaused");
+    await savePairing(this.storage, { refreshToken: granted.refreshToken, drivePaused: undefined });
+
     this.accessToken = granted.accessToken;
     this.expiresAt = Date.now() + (granted.expiresIn || 3600) * 1000;
   }
 
-  /**
-   * Revoking on the way out matters more than usual here: plugin storage is
-   * the webview's localStorage, so a token left behind is readable by every
-   * other plugin installed later.
-   */
+  // Remove local access even when revocation is offline.
   async signOut() {
     const refresh = this.refreshToken;
-    this.storage.delete("refreshToken");
+    await savePairing(this.storage, { refreshToken: undefined });
     this.storage.delete("folderId");
+    this.storage.delete("mediaFolderId");
     this.accessToken = null;
     if (!refresh) return;
     try {
@@ -2281,14 +2433,16 @@ class Google {
     const head = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`;
     const body = new Blob([head, bytes, `\r\n--${boundary}--`]);
     const path = existingId
-      ? `/upload/drive/v3/files/${existingId}?uploadType=multipart&fields=id`
-      : "/upload/drive/v3/files?uploadType=multipart&fields=id";
+      ? `/upload/drive/v3/files/${existingId}?uploadType=multipart&fields=id,modifiedTime`
+      : "/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime";
     const response = await this.api(path, {
       method: existingId ? "PATCH" : "POST",
       headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
       body,
     });
-    return (await response.json()).id;
+    const saved = await response.json();
+    this.uploaded = { id: saved.id, version: saved.modifiedTime };
+    return saved.id;
   }
 
   async delete(fileId) {
@@ -2326,7 +2480,10 @@ export class SharedFolder {
   async folderId() { return ""; }
   async mediaFolderId() { return "media."; }
   async list(prefix = "") {
+    if (!prefix) this.listedMedia = null;
     const files = await this.folder.list();
+    if (!prefix) this.listedMedia = files.filter(f => f.modified !== "conflicted-copy" && f.name.startsWith("media."))
+      .map(f => ({ id: f.name, name: f.name.slice(6), modifiedTime: f.modified }));
     this.conflicted = files.some((file) => file.modified === "conflicted-copy");
     return files.filter((file) => file.modified !== "conflicted-copy")
       .filter((file) => file.name.startsWith(prefix) && (prefix || !file.name.startsWith("media.")))
@@ -2345,7 +2502,8 @@ export class SharedFolder {
 
 // A server rejection or a Core error, turned into what the user can act on.
 // `code` is stable: revoked, certificate-changed, certificate-untrusted,
-// unreachable, version, http.
+// unreachable, version, http, and for Windows' credential store (NO-513)
+// credential-missing, credential-locked, credential-full.
 export class ServerProblem extends Error {
   constructor(code, message) {
     super(message);
@@ -2361,8 +2519,8 @@ export function protocolProblem(info) {
   if (![min, max].every(Number.isSafeInteger) || min < 0 || min > max)
     return new ServerProblem("http", t("The server rejected protocol 1. Check the server address and supported protocols."));
   const values = { app: info.clientVersion ?? "?", server: info.version ?? "?", range: min === max ? min : min + "–" + max };
-  if (min > 1) return new ServerProblem("version", t("Notible {app} uses protocol 1. Notible Server {server} supports {range}. Update Notible.", values));
-  if (max < 1) return new ServerProblem("version", t("Notible {app} uses protocol 1. Notible Server {server} supports {range}. Update the server.", values));
+  if (min > 1) return Object.assign(new ServerProblem("version", t("Notible {app} uses protocol 1. Notible Server {server} supports {range}. Update Notible.", values)), { protocol: { ...values, code: "app-old" } });
+  if (max < 1) return Object.assign(new ServerProblem("version", t("Notible {app} uses protocol 1. Notible Server {server} supports {range}. Update the server.", values)), { protocol: { ...values, code: "server-old" } });
   return null;
 }
 
@@ -2374,19 +2532,29 @@ export function serverProblem(error) {
   if (error instanceof ServerProblem) return error;
   const text = String(error?.message ?? error);
   if (text.startsWith("certificate-changed")) {
-    return new ServerProblem("certificate-changed", t("The server's certificate has changed, so sync is paused. If you renewed it on purpose, disconnect and pair again. Otherwise someone may be intercepting the connection."));
+    return new ServerProblem("certificate-changed", t("The server's certificate has changed. You may need to sign in to this network. Sync waits for the original certificate. If it was renewed, compare the new fingerprint before you connect again."));
   }
   if (text.startsWith("certificate-untrusted")) {
-    return new ServerProblem("certificate-untrusted", t("The server's certificate is not trusted. Pair again to check its fingerprint."));
+    return new ServerProblem("certificate-untrusted", t("The server's certificate is not trusted. Connect again to check its fingerprint."));
   }
   if (text.startsWith("unreachable")) {
     return new ServerProblem("unreachable", t("Can't reach the server. Your changes are kept here and sync when it is back."));
   }
   if (text.startsWith("pair-failed: 401") || text.startsWith("pair-failed: 404")) {
-    return new ServerProblem("http", t("The server did not accept this pairing code. Codes work once and for 10 minutes: make a new one."));
+    return new ServerProblem("http", t("The server did not accept this code. Codes work once, for 10 minutes: make a new one."));
   }
   if (text.startsWith("pair-failed: 429")) {
     return new ServerProblem("http", t("Too many attempts. Wait a few minutes and try again."));
+  }
+  // The store's own sentences (keyring). Only "no entry" means it is gone.
+  if (text.startsWith("No matching entry found in secure storage")) {
+    return new ServerProblem("credential-missing", t("Windows no longer has this device's sign-in for the server. Try again, or connect this device again in Settings → Sync."));
+  }
+  if (/^Platform secure storage failure: Windows error code 8$/.test(text)) {
+    return new ServerProblem("credential-full", t("Windows can't save more sign-ins. Remove ones you no longer use in Credential Manager."));
+  }
+  if (/^(Platform secure storage failure|Couldn't access platform secure storage)\b/.test(text)) {
+    return Object.assign(new ServerProblem("credential-locked", t("Windows won't open this device's sign-in for the server right now.")), { detail: text });
   }
   return new ServerProblem("http", text);
 }
@@ -2426,10 +2594,20 @@ const SNAPSHOT_NAME = /^device-[A-Za-z0-9_-]{1,128}\.json$/;
 // Core's route filter takes names as they are ("media/<uuid>.png"); the
 // server's names are already this safe, so they are never percent-encoded.
 
+// The most any device reads from a server: MAX_FILE in Core's sync_http.rs. The
+// server itself takes more, so the sender has to stop (NO-476).
+const MAX_FILE = 64 * 1024 * 1024;
+
 // The engine's view of a Notible server: the same calls as Google and
 // SharedFolder, on the server's blob API through Core (which holds the
 // token). Snapshots are `device-<server device id>.json`, media
 // `media/<uuid>.<ext>`; every write is conditional on the listed revision.
+function serverRefusal(reason) {
+  if (reason === "This device was removed from the server") return new ServerProblem("revoked", t("This device was removed from the server. Connect it again to keep syncing."));
+  if (reason === "Invalid credentials") return Object.assign(new ServerProblem("revoked", t("The server no longer accepts this device. Connect it again to keep syncing.")), { expired: true });
+  return serverProblem("unreachable");
+}
+
 export class ServerRemote {
   kind = "notible-server";
   capabilities = { conditionalWrite: true, changeFeed: true, leases: true };
@@ -2441,7 +2619,7 @@ export class ServerRemote {
     this.reachable = null;
     this.contact = 0;
   }
-  signedIn() { return !["revoked", "certificate-changed"].includes(this.problem?.code); }
+  signedIn() { return this.problem?.code !== "revoked"; }
   async signIn() {}
   async signOut() {}
   async folderId() { return ""; }
@@ -2509,7 +2687,7 @@ export class ServerRemote {
         }
         this.checkActive();
         // watchServer has its own backoff, including for "Too many polls".
-        if (!transfer || poll || this.leaving || response.status !== 429) break;
+        if (!transfer || poll || response.status !== 429) break;
         this.resumeAt = Date.now() + 61000;
         if (attempt >= 3) break;
       }
@@ -2520,9 +2698,7 @@ export class ServerRemote {
     }
     if (response.status === 401) {
       const reason = (() => { try { return JSON.parse(atob(response.data)).error; } catch { return ""; } })();
-      const problem = new ServerProblem("revoked", /removed/i.test(reason ?? "")
-        ? t("This device was removed from the server. Pair it again to keep syncing.")
-        : t("The server no longer accepts this device's token. Pair it again to keep syncing."));
+      const problem = serverRefusal(reason);
       this.note(problem);
       throw problem;
     }
@@ -2547,7 +2723,7 @@ export class ServerRemote {
   fail(response, what) {
     let reason = "";
     try { reason = JSON.parse(atob(response.data)).error ?? ""; } catch { /* not JSON */ }
-    if (response.status === 507) return new ServerProblem("http", t("The server is out of space or over its quota."));
+    if (response.status === 507) return Object.assign(new ServerProblem("http", t("The server is out of space or over its quota.")), { full: true });
     return new ServerProblem("http", `${what}: ${response.status}${reason ? ` ${reason}` : ""}`);
   }
 
@@ -2559,7 +2735,7 @@ export class ServerRemote {
       const response = await this.call("GET", `blobs?prefix=${encodeURIComponent(filter)}&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
       if (response.status !== 200) throw this.fail(response, "list");
       const body = JSON.parse(new TextDecoder().decode(fromBase64(response.data)));
-      if (page === 0) this.listedSeq = body.seq;
+      if (!prefix && page === 0) this.listedSeq = body.seq;
       for (const item of body.items ?? []) {
         this.revisions.set(item.name, item.revision);
         if (prefix === "media/") out.push({ id: item.name, name: `${item.name.slice(6)}.bin`, modifiedTime: item.revision });
@@ -2579,6 +2755,7 @@ export class ServerRemote {
   }
 
   async upload(name, bytes, existingId, prefix = "") {
+    if (bytes.length > MAX_FILE) throw Object.assign(new ServerProblem("too-large", t("Your notes and tables, without images, are over 64 MB. Your other devices can't read a file that large, so this device sends nothing.")), { pageProblem: { code: "too-large" } });
     const id = prefix === "media/" ? `media/${name.replace(/\.bin$/, "")}` : existingId ?? name;
     const data = toBase64(bytes);
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -2586,6 +2763,7 @@ export class ServerRemote {
       const response = await this.call("PUT", `blobs/${id}`, data, revision ? `"${revision}"` : "*");
       if (response.status === 200) {
         this.revisions.set(id, JSON.parse(new TextDecoder().decode(fromBase64(response.data))).revision);
+        this.uploaded = { id, version: this.revisions.get(id) };
         return id;
       }
       // Media is named by its content's UUID: already there is done.
@@ -2594,7 +2772,8 @@ export class ServerRemote {
       // response): read its revision again and replace it once.
       if (response.status === 412 && attempt === 0) {
         this.revisions.delete(id);
-        await this.list(prefix);
+        const file = (await this.list(prefix)).find((item) => item.id === id);
+        if (file) await this.recheck?.(file);
         continue;
       }
       throw this.fail(response, "upload");
@@ -2626,6 +2805,407 @@ export class ServerRemote {
   }
 }
 
+// <sync-place>
+// Reserved attachment extension. Older clients only download referenced
+// images. Never replace a snapshot or depend on a mutable media blob.
+export function folderProblem(error, path, readable = false) {
+  const message = String(error?.message ?? error);
+  const limit = /max 64 MB/.test(message) ? "file" : /20000 files/.test(message) ? "files"
+    : /shared folder is full \(1 GB\)/.test(message) ? "size" : null;
+  if (limit) return { code: "folder-limit", limit };
+  if (/os error 32\b/.test(message)) return { code: "folder-busy" };
+  if (/os error (2|3|53|64|67|1231)\b|Sync folder unavailable/i.test(message)) return { code: "folder-missing", path };
+  if (/os error (5|19|65|86|1219|1326|1331)\b|access (is )?denied/i.test(message))
+    return { code: "folder-denied", access: readable ? "read" : "none", path };
+  return null;
+}
+
+export function emptyPlace(files, id, role, location, installation) {
+  const own = ownNames({}, { deviceId: id, installation });
+  if (role !== "other" || files.some(f => /^device-.+\.json$/.test(f.name) && !own.includes(f.name))) return null;
+  return { code: "empty", ...location };
+}
+
+export async function publishMove(remote, key, device, place, time = Date.now(), storage) {
+  const folder = await remote.mediaFolderId();
+  const bytes = await seal(key, { device, place, time });
+  const name = crypto.randomUUID() + ".move.bin";
+  // Plugin storage survives a workspace restore. Record the exact notice
+  // before publishing, even if the upload's acknowledgement is lost.
+  if (place) storage?.set("ownMove:" + name, device);
+  await remote.upload(name, bytes, undefined, folder);
+}
+
+export async function readMoves(remote, key, files, cache = new Map()) {
+  const latest = new Map();
+  files ??= await remote.list(await remote.mediaFolderId());
+  for (const file of files) {
+    if (!/^[\da-f-]{36}\.move\.bin$/.test(file.name)) continue;
+    const cached = cache.get(file.id);
+    let value = file.modifiedTime && cached?.version === file.modifiedTime ? cached.value : null;
+    if (!value) {
+      const bytes = await remote.download(file.id);
+      if (bytes.length > 4096) continue;
+      try { value = await unseal(key, bytes); } catch { continue; }
+      if (!value || !["folder", "drive", "server", null].includes(value.place)
+          || !Number.isSafeInteger(value.time) || value.time <= 0
+          || typeof value.device !== "string" || !/^[\w-]{1,128}$/.test(value.device)) continue;
+      cache.set(file.id, { version: file.modifiedTime, value });
+    }
+    const previous = latest.get(value.device);
+    if (!previous || previous.time < value.time || (previous.time === value.time && !value.place))
+      latest.set(value.device, { ...value, name: file.name });
+  }
+  return latest;
+}
+
+async function checkMoves(sync, key, { deviceId }) {
+  const { remote, context: { storage } } = sync;
+  if (!remote.mediaFolderId) return;
+  if (sync.moveRemote !== remote || sync.moveKey !== storage.get("key")) {
+    sync.moveRemote = remote;
+    sync.moveKey = storage.get("key");
+    sync.moveCache = new Map();
+  }
+  const media = remote.listedMedia ?? await remote.list(await remote.mediaFolderId());
+  sync.mediaListing = media;
+  const latest = await readMoves(remote, key, media, sync.moveCache);
+  sync.moves = new Map();
+  sync.placeProblem = null;
+  const own = [];
+  for (const [device, move] of latest) {
+    if (!move.place) continue;
+    // A restore changes the ID. A clone can share the installation mark,
+    // so only a local record of this particular notice can stand in for it.
+    if (device === deviceId || storage.get("ownMove:" + move.name) === device) {
+      own.push(move);
+      continue;
+    }
+    sync.moves.set(device, move);
+    if (storage.get("keptMove:" + device) === move.time) continue;
+    if (!sync.placeProblem || move.time > sync.placeProblem.time)
+      sync.placeProblem = { code: "moved", ...move };
+  }
+  if (sync.placeProblem) {
+    // Otherwise two returning devices wait for each other forever. Only
+    // withdraw our own notices. A failed write is retried on the next run.
+    await withdrawMoves(remote, key, own);
+    throw new Error(t("Another device now syncs in another place. Sync here is paused. Choose the new place or keep the old one."));
+  }
+  return own;
+}
+
+async function withdrawMoves(remote, key, moves) {
+  for (const move of moves ?? []) {
+    await publishMove(remote, key, move.device, null, Math.max(Date.now(), move.time + 1));
+  }
+}
+
+export function prepareNotice(sync, next, disconnect = false) {
+  const previous = sync.target;
+  const key = sync.context.storage.get("key");
+  if (disconnect || !key || !sync.remote.signedIn()) return;
+  if (!previous && !next) return;
+  if (previous?.path && previous.path === next?.path) return;
+  // The same vault under another address is still the same place.
+  if (previous?.kind === "server" && previous.vault === next?.vault) return;
+  const old = transport(sync.context, previous);
+  const place = !next ? "drive" : next.kind === "server" ? "server" : "folder";
+  return async () => {
+    try {
+      const local = await sync.context.data.sync.export();
+      await publishMove(old, decodeKey(key), local.deviceId, place, Date.now(), sync.context.storage);
+    } catch {
+      sync.moveFailed = true;
+      sync.context.ui.notice(t("We couldn't tell your other devices about the new place. Change it on each of them."), { timeoutMs: 15000 });
+    }
+  };
+}
+// </sync-place>
+
+// <sync-unread>
+// NO-487: a run that couldn't read another device's file is never "synced".
+// The same text in both plugins; plugins/shared/sync-unread.check.mjs runs it in each.
+const SNAPSHOT_FILE = /^device-.+\.json$/;
+const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export const readPauses = [500, 2000];
+
+/** The whole place failed, not one file: nothing can be said about a device. */
+function placeFailed(error) {
+  if (error?.retryDrive || (error?.code && error.code !== "http")) return true;
+  return error instanceof TypeError
+    || /Drive returned (401|429)|rateLimit|signed out|Not signed in|Sync folder unavailable|os error (3|53|64|67|1231|1326)\b/i.test(String(error?.message ?? error));
+}
+
+function unreadable(reason, cause) {
+  const error = new Error(cause?.message ?? String(cause));
+  error.unread = reason; // "closed" or "missing"
+  return error;
+}
+
+/**
+ * One device's snapshot, opened. A folder can hold a file that Syncthing,
+ * Nextcloud or a slow NAS is still copying: read it again, for as long as it
+ * keeps changing (up to about 10 s), before calling it unreadable.
+ */
+export async function openSnapshot(remote, key, file, patient = true) {
+  let last;
+  let previous;
+  for (let attempt = 0; ; attempt++) {
+    let bytes = null;
+    try { bytes = await remote.download(file.id); }
+    catch (error) {
+      if (placeFailed(error)) throw error;
+      last = unreadable("missing", error);
+    }
+    if (bytes) {
+      try { return await unseal(key, bytes); } catch (error) { last = unreadable("closed", error); }
+      if (remote.kind !== "folder") throw last; // Drive and the server never show half a file
+    }
+    const growing = bytes && previous && (bytes.length !== previous.length || bytes.some((byte, at) => byte !== previous[at]));
+    previous = bytes ?? previous;
+    if (!patient || attempt >= (growing ? 5 : readPauses.length)) throw last;
+    await settle(readPauses[Math.min(attempt, readPauses.length - 1)]);
+  }
+}
+
+const peerOfFile = (peers, file) => Object.entries(peers).find(([id, peer]) => peer.file === file.id || file.name === `device-${id}.json` || file.name.startsWith(`device-${id}-`))?.[1];
+
+/** Collects what one run couldn't read. `peers` is what earlier runs read. */
+function unreadFiles(sync, peers) {
+  const { storage } = sync.context;
+  const before = storage.get("unread") ?? {};
+  const found = new Map();
+  return {
+    found,
+    // A file that failed in this very version already had its patience.
+    patient: (file) => !file.modifiedTime || before[file.id]?.version !== file.modifiedTime,
+    /** False: this version was taken in before (with the previous key), so nothing is missing here. */
+    add(file, error) {
+      const peer = peerOfFile(peers, file);
+      if (file.modifiedTime && peer?.version === file.modifiedTime) return false;
+      found.set(file.id, { version: file.modifiedTime, name: peer?.name ?? "", reason: error.unread === "missing" ? "missing" : peer ? "damaged" : "key" });
+      return true;
+    },
+    async finish(relist) {
+      // A file that is gone by now belonged to a device that just left.
+      if ([...found.values()].some((item) => item.reason === "missing")) {
+        const left = new Set((await relist()).map((file) => file.id));
+        for (const id of [...found.keys()]) if (!left.has(id)) found.delete(id);
+      }
+      const next = {};
+      for (const [id, item] of found) next[id] = { ...item, ignored: Boolean(item.version && before[id]?.ignored && before[id].version === item.version) };
+      if (Object.keys(next).length || Object.keys(before).length) storage.set("unread", next);
+      sync.unread = Object.values(next).filter((item) => !item.ignored).map(({ name, reason }) => ({ name, reason }));
+      return sync.unread;
+    },
+  };
+}
+
+/** A leftover of an old device never changes; the user drops it in this version only. */
+export function ignoreUnread(sync) {
+  const { storage } = sync.context;
+  // Only what can be a leftover: a file the place can't give now may still arrive.
+  storage.set("unread", Object.fromEntries(Object.entries(storage.get("unread") ?? {}).map(([id, item]) => [id, { ...item, ignored: item.reason !== "missing" }])));
+  sync.unread = [];
+}
+
+function unreadText(unread) {
+  return [t("Not everything is synced."), ...unread.map(({ name, reason }) => {
+    const device = name ? `“${name}”` : t("another device");
+    if (reason === "missing") return t("The file from {device} can’t be read now. Sync will try again.", { device });
+    if (reason === "key") return t("The notes from {device} use another key, or its file is damaged.", { device });
+    return t("The file from {device} is damaged. Open Notible there, change any note and sync.", { device });
+  })].join(" ");
+}
+
+function keyProblem(code) {
+  const error = new Error(code === "not-empty"
+    ? t("Another device already keeps notes here. Enter its key, or choose an empty place.")
+    : code === "key-missing"
+      ? t("Another device keeps notes here, but the key file hasn’t arrived. Wait until the folder has finished copying, or sync on the other device first.")
+      : t("This key doesn’t open the notes already kept here, so nothing was sent. Enter the key from your other device."));
+  error.keyProblem = code;
+  return error;
+}
+
+/** Before a key is saved for a place: never a second key where notes are already kept. */
+export async function checkPlaceKey(remote, key, own) {
+  const files = (await remote.list()).filter((file) => SNAPSHOT_FILE.test(file.name));
+  if (!files.some((file) => !own.includes(file.name))) return;
+  if (!key) throw keyProblem("not-empty");
+  for (const file of files) {
+    try { await openSnapshot(remote, key, file); return; }
+    catch (error) { if (!error.unread) throw error; }
+  }
+  throw keyProblem("wrong-key");
+}
+
+// Folder pictures are immutable. Remember lengths across restarts so we can
+// check a shortened copy without downloading every picture on every sync.
+async function checkFolderPicture(sync, key, name, file, sizes) {
+  const { data } = sync.context;
+  const remote = sync.remote;
+  const size = Number(file.modifiedTime.slice(5));
+  // Even the nonce and authentication tag alone take 28 bytes.
+  if (size < (sizes[name] ?? 28)) {
+    const bytes = await remote.download(file.id);
+    if (bytes.length !== size) return false; // still arriving
+    try { await unseal(key, bytes); }
+    catch (error) {
+      const replacement = await seal(key, await data.sync.media.read(name));
+      if (replacement.length <= size) throw error;
+      const written = await remote.folder.write(file.id, toBase64(replacement), { repairSize: size });
+      if (written) sizes[name] = replacement.length;
+      return written;
+    }
+  }
+  sizes[name] = size;
+  return false;
+}
+
+/** After a change of key, images sent under the old one can't be opened by anybody: send them again, once. */
+async function resendImages(sync, key, names, remote, folder) {
+  const { storage, data } = sync.context;
+  if (!storage.get("checkMedia")) return;
+  for (const name of names) {
+    const id = remote.get(`${name}.bin`);
+    if (!id) continue;
+    try { await unseal(key, await sync.remote.download(id)); continue; }
+    catch (error) { if (placeFailed(error)) throw error; }
+    await sync.remote.upload(`${name}.bin`, await seal(key, await data.sync.media.read(name)), id, folder);
+  }
+  storage.delete("checkMedia");
+}
+// </sync-unread>
+
+// <sync-own>
+// NO-474: is our own file still the one we sent? A backup put back at the
+// place replaces it with an older one; another installation with the same
+// device id (a Notible folder copied before 1.3.1) replaces it with its own.
+// The same text in both plugins; plugins/shared/sync-own.check.mjs runs it in each.
+
+/**
+ * Two installations share this device id. Core gives this one a new id, and
+ * the usual "Connect as a new device" pause takes over. Nothing is sent.
+ */
+async function pauseCopied(sync) {
+  await sync.context.data.sync.pairing?.copied?.();
+  sync.copied = true;
+  throw Object.assign(new Error(t("Sync pauses when you copy a profile, change workspaces or restore a backup, even the latest one. Your notes are safe here. Connect as a new device to avoid overwriting newer edits.")), { copied: true });
+}
+
+// Only two known marks can differ: files from Sync 0.5.2 and Simple 0.5.16, and an older Core, have none.
+const foreignMark = (snapshot, mark) => isString(mark) && isString(snapshot?.installation) && snapshot.installation !== mark;
+
+/** True: `file` is what we sent last. False: send again. Pauses if another installation wrote it. */
+async function isOurLast(sync, key, file, mark) {
+  if (!file) return false;
+  const { sent } = sync;
+  if (sent?.version && sent.id === file.id && sent.version === file.modifiedTime) return true;
+  let found = null;
+  try { found = await openSnapshot(sync.remote, key, file); }
+  catch (error) { if (error.unread !== "closed") throw error; } // damaged or under an old key: replace it
+  if (foreignMark(found, mark)) await pauseCopied(sync);
+  if (!sent || !found || found.writtenAt !== sent.writtenAt || found.deviceId !== sent.deviceId) return false;
+  sync.sent = { ...sent, id: file.id, version: file.modifiedTime };
+  return true;
+}
+
+/** Replaces our own file, after one more look at who wrote it last. */
+async function sendOwn(sync, key, name, snapshot, checked) {
+  const { remote } = sync;
+  const look = (file) => isOurLast(sync, key, file, snapshot.installation);
+  const now = (await remote.list()).find((file) => file.name === name);
+  if (now && (!now.modifiedTime || now.modifiedTime !== checked?.modifiedTime)) await look(now);
+  const sealed = await seal(key, snapshot);
+  remote.recheck = look; // the server refuses a write over a version we haven't seen
+  remote.uploaded = null;
+  let id;
+  try { id = await remote.upload(name, sealed, now?.id); } finally { remote.recheck = null; }
+  // A folder doesn't tell the version of what we wrote: the next run reads it once.
+  const written = remote.uploaded;
+  sync.sent = { id, version: written && written.id === id ? written.version : undefined, writtenAt: snapshot.writtenAt, deviceId: snapshot.deviceId };
+}
+// NO-499: a folder and Drive can't refuse a write, so two copies of one Notible
+// folder must never write the same file: the name carries the installation's
+// mark. The server names files itself and refuses a write over an unseen one.
+// NO-500: the files left under earlier names stay. Nothing here can delete only
+// the version it read, and a copy on an older Sync may be writing that file.
+const shortMark = (mark) => (isString(mark) ? mark.slice(0, 16) : "");
+
+/** Our file in this place, then the one that versions without marks wrote. */
+function ownNames(remote, { deviceId, installation }) {
+  if (remote.ownName) return [remote.ownName()];
+  const plain = `device-${deviceId}.json`;
+  return installation ? [`device-${deviceId}-${shortMark(installation)}.json`, plain] : [plain];
+}
+
+/**
+ * Who a snapshot counts as here. Two copies with one device id are two
+ * devices to everybody else, or one's edits would hide the other's.
+ */
+function peerIdOf(peers, { deviceId, installation, writtenAt }, file) {
+  const known = peers[deviceId];
+  if (!known || known.file === file.id || known.mark === (installation || undefined)) return deviceId;
+  const other = `${deviceId}.${shortMark(installation) || "old"}`;
+  if (peers[other] || (known.mark && installation)) return other;
+  // One of the two has no mark. The older one of that kind is what the device
+  // left behind when it was updated; a newer one is a copy on an older Sync.
+  const [plain, marked] = known.mark ? [writtenAt, known.writtenAt] : [known.writtenAt, writtenAt];
+  return plain > (marked ?? 0) ? other : deviceId;
+}
+
+// </sync-own>
+
+// <sync-last>
+// NO-486: one more sync before Disconnect or a change of place. The same text
+// in both plugins; plugins/shared/sync-last.check.mjs runs it in each.
+export const lastSyncLimit = { ms: 15_000 };
+
+/** What was changed here since our last complete sync; null when that isn't known. */
+async function unsentItems(sync) {
+  const since = sync.context.storage.get("sentAt");
+  if (!since) return null;
+  const local = await sync.context.data.sync.export();
+  const newer = (rows, field) => (rows ?? []).some((row) => row[field] > since);
+  return {
+    items: local.objects.filter((row) => row.updated_at > since).map(({ id, title }) => ({ id, name: title })),
+    other: newer(local.tombstones, "deleted_at") || newer(local.relations, "created_at") || newer(local.relationTombstones, "deleted_at")
+      || (local.pluginData ?? []).some((row) => (row.updated_at ?? row.updatedAt ?? Infinity) > since),
+  };
+}
+
+/**
+ * Null: go on. Otherwise the page's `last-sync` problem, with nothing changed.
+ * A blocked Sync sends nothing here: run() refuses before it uploads.
+ */
+export async function finalSync(sync, action) {
+  const { storage } = sync.context;
+  if (!storage.get("key")) return null; // never set up here
+  const joined = storage.get("lastSync") || sync.target?.moving;
+  if (action === "move" && !sync.remote.signedIn()) return null; // everything goes to the new place anyway
+  let detail = "";
+  let timer;
+  const attempt = (async () => {
+    // One already running may have started before the last edit.
+    while (sync.applying) await sync.running;
+    return sync.run();
+  })().catch((error) => { detail = error?.message || String(error); return null; });
+  const result = await Promise.race([attempt, new Promise((resolve) => { timer = setTimeout(() => resolve("late"), lastSyncLimit.ms); })]);
+  clearTimeout(timer);
+  if (result && result !== "late") {
+    const received = !result.incomplete && !sync.unread.length;
+    if (!result.pendingImages && (action === "disconnect" || received)) return null;
+    return { code: "last-sync", action, sent: !result.pendingImages, detail: sync.status.text };
+  }
+  if (!joined) return null; // no sync here ever worked, so nobody counts on this place
+  if (result === "late") detail = t("It took too long.");
+  const unsent = await unsentItems(sync).catch(() => null);
+  if (unsent && !unsent.items.length && !unsent.other) return null; // nothing waits
+  return { code: "last-sync", action, items: unsent && !unsent.other ? unsent.items : undefined, known: unsent?.items ?? [], detail };
+}
+
 function transport(context, target) {
   if (!target) return new Google(context.storage, context.oauth);
   if (target.kind === "server") return new ServerRemote(context.data.sync.server, target);
@@ -2634,7 +3214,7 @@ function transport(context, target) {
   return new SharedFolder({
     list: async () => { if (!api) throw new Error(t("Sync folder unavailable.")); return api.list(id); },
     read: (name) => api.read(id, name),
-    write: (name, data, options) => api.write(id, name, data, options?.ifAbsent),
+    write: (name, data, options) => api.write(id, name, data, options?.ifAbsent, options?.repairSize),
     remove: (name) => api.remove(id, name),
   });
 }
@@ -2649,7 +3229,7 @@ function recoverKeyChange(storage) {
   if (!pending) return;
   if (storage.get("syncServer")?.id !== pending.id) {
     storage.set("key", pending.previous);
-    if (storage.get("key") !== pending.previous) throw new Error(t("Could not switch workspace keys safely. Check your settings and try again."));
+    if (storage.get("key") !== pending.previous) throw new Error(t("Could not change the encryption key safely. Check your settings and try again."));
   }
   storage.delete("keyChange");
 }
@@ -2658,9 +3238,16 @@ function recoverKeyChange(storage) {
  * Leave the old target and make `next` (null = Google Drive) the one in use.
  * Local data is never touched: the first run on the new target uploads it.
  */
-async function switchTarget(sync, next, initialKey) {
+/** `account`: the Google sign-in to use from now on, when it is a new one. */
+async function switchTarget(sync, next, initialKey, { disconnect = false, account } = {}) {
   const { data, storage } = sync.context;
   const previous = sync.target;
+  // A server is checked by verifyDestination. Drive is checked by the first run.
+  if (next && next.kind !== "server" && !initialKey && storage.get("key")) {
+    const place = transport(sync.context, next);
+    await checkPlaceKey(place, decodeKey(storage.get("key")), ownNames(place, await data.sync.export()));
+  }
+  const notify = prepareNotice(sync, next, disconnect);
   sync.switching = true;
   sync.remote.cancel?.();
   try {
@@ -2669,257 +3256,96 @@ async function switchTarget(sync, next, initialKey) {
       storage.delete("bases:" + id);
       storage.delete("tableBases:" + id);
     }
-    for (const key of ["peers", "lastSync", "lastPush"]) storage.delete(key);
+    for (const key of ["peers", "lastSync", "lastPush", "sentAt"]) storage.delete(key);
     sync.pendingNotices?.clear();
     sync.seen = new Map();
-    sync.seenTypes = sync.pushedDigest = undefined;
-    // Persist the key before publishing a target to the background watcher.
-    // Keep the old selection until the new selection has been saved.
-    if (next?.kind === "server") {
-      const previousKey = storage.get("key");
-      const failed = () => { throw new Error(t("Could not switch workspace keys safely. Check your settings and try again.")); };
-      try {
-        if (previousKey && initialKey !== previousKey) {
-          storage.set("keyChange", { id: next.id, previous: previousKey });
-          if (storage.get("keyChange")?.id !== next.id) failed();
+    sync.seenTypes = sync.pushedDigest = sync.sent = undefined;
+    if (storage.commit) {
+      if (disconnect) {
+        await storage.commit(null);
+        storage.delete("folderId");
+        storage.delete("mediaFolderId");
+      } else await storage.commit(next?.kind === "server" ? {
+        key: initialKey, syncServer: next, syncFolder: undefined,
+        [pendingKey(next)]: undefined,
+      } : { key: initialKey, syncFolder: next ?? undefined, syncServer: undefined, ...(account ? { refreshToken: account, drivePaused: undefined } : {}) });
+    } else {
+      // Persist the key before publishing a target to the background watcher.
+      // Keep the old selection until the new selection has been saved.
+      if (next?.kind === "server") {
+        const previousKey = storage.get("key");
+        const failed = () => { throw new Error(t("Could not change the encryption key safely. Check your settings and try again.")); };
+        try {
+          if (previousKey && initialKey !== previousKey) {
+            storage.set("keyChange", { id: next.id, previous: previousKey });
+            if (storage.get("keyChange")?.id !== next.id) failed();
+          }
+          storage.set("key", initialKey);
+          if (storage.get("key") !== initialKey) failed();
+          storage.set("syncServer", next);
+          if (storage.get("syncServer")?.id !== next.id) {
+            if (!previousKey) storage.delete("key");
+            failed();
+          }
+        } finally {
+          recoverKeyChange(storage);
         }
-        storage.set("key", initialKey);
-        if (storage.get("key") !== initialKey) failed();
-        storage.set("syncServer", next);
-        if (storage.get("syncServer")?.id !== next.id) {
-          if (!previousKey) storage.delete("key");
-          failed();
-        }
-      } finally {
-        recoverKeyChange(storage);
-      }
-    } else if (next) storage.set("syncFolder", next);
-    // Disconnect must never resume an old Drive account behind the user's back.
-    if (previous?.kind === "server" && !next) storage.set("drivePaused", true);
-    if (!next || next.kind === "server") storage.delete("syncFolder");
-    if (next?.kind !== "server") storage.delete("syncServer");
+      } else if (next) storage.set("syncFolder", next);
+      // Disconnect must never resume an old Drive account behind the user's back.
+      if (disconnect) { storage.delete("key"); storage.delete("refreshToken"); storage.set("drivePaused", true); }
+      else if (initialKey) storage.set("key", initialKey);
+      if (account) { storage.set("refreshToken", account); storage.delete("drivePaused"); }
+      if (!next || next.kind === "server") storage.delete("syncFolder");
+      if (next?.kind !== "server") storage.delete("syncServer");
+    }
+    if (account) { storage.delete("folderId"); storage.delete("mediaFolderId"); }
     sync.target = next;
+    sync.placeProblem = sync.pageError = sync.lastResult = null;
+    sync.waiting = [];
+    sync.unread = [];
+    sync.keyProblem = null;
+    sync.moves = new Map();
+    sync.moveFailed = false;
+    await notify?.();
     sync.remote = transport(sync.context, next);
-    sync.setStatus("idle", t("Never synchronised."));
+    sync.setStatus("idle", t("Not synced yet."));
   } finally {
     sync.switching = false;
   }
   sync.watchFolder?.();
-  if (previous?.kind === "server") await leaveServer(sync, previous);
+  if (previous?.kind === "server") return leaveServer(sync, previous);
   else if (previous && data.sync.folder) await data.sync.folder.forget(previous.id).catch(() => {});
 }
 
 /**
- * Disconnect: remove this device's snapshot and the device itself from the
- * server while it answers, then forget the credential here. Offline, only
+ * Disconnect: remove the device from the server while it answers, then forget
+ * the credential here. Its encrypted file stays (NO-486): it may be the only
+ * copy left, and the next device with the key reads it. Offline, only
  * the local credential goes; the server's admin can remove the device.
  */
-async function leaveServer(sync, target) {
+export async function leaveServer(sync, target) {
   const api = sync.context.data.sync.server;
-  if (!api) return false;
+  let timer;
   let left = false;
   try {
-    const remote = new ServerRemote(api, target);
-    remote.leaving = true;
-    const own = remote.ownName();
-    await remote.list().catch(() => []);
-    await remote.delete(own).catch(() => {});
-    const result = await api.device(target.id, "leave");
-    left = result.status === 200 || result.status === 401;
-  } catch { /* offline: forget locally only */ }
-  sync.context.storage.delete(cursorKey(target));
-  await api.forget(target.id).catch(() => {});
+    left = await Promise.race([
+      api.device(target.id, "leave").then((result) => result.status === 200 && result.data?.ok === true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), 2500); }),
+    ]);
+  } catch { /* Offline or refused. Do not retain a credential for retries. */ }
+  finally {
+    clearTimeout(timer);
+    await api?.forget(target.id).catch(() => {});
+    sync.context.storage.delete(cursorKey(target));
+  }
+  if (!left) sync.context.ui.notice(t("Disconnected here. The server didn’t confirm removal. If this device is still listed, remove it in the server’s admin panel."), { timeoutMs: 15000 });
   return left;
-}
-
-function row(label, value) {
-  return element("div", { className: "nsync-server-row" }, [
-    element("span", { className: "nsync-server-row__label", textContent: label }),
-    element("span", { className: "nsync-server-row__value", textContent: value }),
-  ]);
-}
-
-function drawQr(qr) {
-  const scale = Math.max(3, Math.floor(196 / (qr.size + 8)));
-  const canvas = element("canvas", { className: "nsync-qr", width: (qr.size + 8) * scale, height: (qr.size + 8) * scale });
-  canvas.setAttribute("role", "img");
-  canvas.setAttribute("aria-label", t("QR code for pairing"));
-  const g = canvas.getContext("2d");
-  if (!g) return canvas;
-  // A QR code needs real black on white to scan, in either theme.
-  g.fillStyle = "#fff";
-  g.fillRect(0, 0, canvas.width, canvas.height);
-  g.fillStyle = "#000";
-  for (let i = 0; i < qr.cells.length; i++) {
-    if (qr.cells[i] === "1") g.fillRect((4 + (i % qr.size)) * scale, (4 + Math.floor(i / qr.size)) * scale, scale, scale);
-  }
-  return canvas;
-}
-
-function serverStatus(sync, container, render) {
-  const { storage, data } = sync.context;
-  const target = sync.target;
-  const remote = sync.remote;
-  const box = element("div", { className: "nsync-server" });
-  const rows = element("div", { className: "nsync-server-rows" });
-  const when = (ms) => ms ? new Date(ms).toLocaleString() : t("never");
-  // Repainted on every status change, so "reachable" and "waiting to send"
-  // follow the feed and the runs without rebuilding the panel.
-  let version = target.version;
-  const paintRows = () => {
-    const reach = remote.problem?.code === "unreachable"
-      ? t("Not reachable, retrying")
-      : remote.problem?.code === "certificate-changed"
-        ? t("Certificate changed")
-        : remote.problem?.code === "revoked"
-          ? t("Removed from the server")
-          : remote.reachable ? t("Reachable") : t("Not checked yet");
-    const pending = storage.get("pendingSince");
-    const certificate = row(t("Certificate"), target.fingerprint ? t("Pinned, SHA-256 {fingerprint}", { fingerprint: `${target.fingerprint.slice(0, 23)}…` }) : t("Checked by a trusted authority"));
-    if (target.fingerprint) certificate.title = target.fingerprint;
-    rows.replaceChildren(
-      row(t("Server"), `${target.name || t("Notible server")}${version ? ` ${version}` : ""} · ${target.origin}`),
-      row(t("This device on the server"), sync.serverDeviceName || target.deviceName || "…"),
-      row(t("Connection"), reach),
-      row(t("Last sync"), when(storage.get("lastSync"))),
-      row(t("Waiting to send"), pending ? t("Changes since {when}", { when: when(pending) }) : t("Nothing")),
-      certificate,
-    );
-    if (target.moving !== undefined) rows.append(element("p", {
-      className: "nsync-hint nsync-transfer",
-      textContent: target.moving ? (["busy", "error"].includes(sync.status.state) ? sync.status.text : t("First transfer pending. Check sync status and use Synchronise now to retry before adding devices.")) : t("Workspace transferred. Save your workspace key and use Add a device for your other devices. Disconnect keeps local data and stops server sync."),
-    }));
-    rows.dataset.connection = remote.problem?.code ?? (remote.reachable ? "ok" : "unknown");
-    if (remote.problem) {
-      const alert = element("p", { className: "nsync-error", textContent: remote.problem.message });
-      alert.setAttribute("role", "alert");
-      rows.append(alert);
-    }
-  };
-  // A revoked token or a changed certificate swaps the actions for "Pair
-  // again", so that flip rebuilds the panel; anything else repaints the rows.
-  const blocked = !remote.signedIn();
-  const moving = !!target.moving;
-  sync.serverRowsOff?.();
-  sync.serverRowsOff = sync.onStatus(() => {
-    if (!rows.isConnected || sync.remote !== remote) return void sync.serverRowsOff?.();
-    if ((!remote.signedIn() !== blocked || !!target.moving !== moving) && !sync.serverSetup) render();
-    else paintRows();
-  });
-  paintRows();
-  box.append(rows);
-  if (sync.serverDeviceName === undefined) {
-    sync.serverDeviceName = null;
-    data.sync.server.device(target.id, "me").then((me) => {
-      if (me.status === 200) sync.serverDeviceName = me.data?.name ?? "";
-      if (rows.isConnected) paintRows();
-    }, () => { sync.serverDeviceName = undefined; });
-  }
-  const actions = element("div", { className: "nsync-actions" });
-  const invite = element("button", { type: "button", textContent: t("Add a device") });
-  const check = element("button", { type: "button", textContent: t("Check connection") });
-  const leave = element("button", { type: "button", className: "nsync-button--danger", textContent: t("Disconnect") });
-  const failure = element("p", { className: "nsync-error" });
-  failure.setAttribute("role", "alert");
-  const invitation = element("div", { className: "nsync-invite" });
-  check.onclick = async () => {
-    check.disabled = true;
-    failure.textContent = "";
-    const blocked = !remote.signedIn();
-    try {
-      const me = await data.sync.server.device(target.id, "me");
-      if (me.status === 401) remote.note(new ServerProblem("revoked", t("This device was removed from the server. Pair it again to keep syncing.")));
-      else remote.note(null);
-      if (me.status === 200) sync.serverDeviceName = me.data?.name ?? "";
-    } catch (error) {
-      remote.note(serverProblem(error));
-    } finally {
-      check.disabled = false;
-      // The right certificate is back (or the device was restored): resume.
-      if (blocked && remote.signedIn()) {
-        sync.setStatus("idle", t("Never synchronised."));
-        sync.watchFolder?.();
-      }
-      render();
-    }
-  };
-  const hint = element("p", { className: "nsync-hint" });
-  invite.disabled = true;
-  // Refresh on each panel open and after Check connection. A failed
-  // discovery must not disable transport to an already paired vault.
-  const discover = async () => {
-    const { status, data: info } = await data.sync.server.device(target.id, "info");
-    const problem = protocolProblem(info);
-    if (problem) throw problem;
-    if (status !== 200 || !info) throw new ServerProblem("http", t("The server rejected protocol 1. Check the server address and supported protocols."));
-    version = info.version;
-    return canInvite(info);
-  };
-  if (!blocked && !moving) discover().then((allowed) => {
-    invite.disabled = !allowed;
-    if (!allowed) hint.textContent = t("Add a device needs Notible Server 1.0 or later. You can still pair from the admin panel.");
-    paintRows();
-  }, (error) => { hint.textContent = serverProblem(error).message; });
-  invite.onclick = async () => {
-    if (invite.disabled) return;
-    invite.disabled = true;
-    invitation.replaceChildren(); // Hide the previous single-use link while issuing a new one.
-    failure.textContent = "";
-    try {
-      if (!await discover()) {
-        hint.textContent = t("Add a device needs Notible Server 1.0 or later. You can still pair from the admin panel.");
-        return;
-      }
-      const key = storage.get("key");
-      const result = await data.sync.server.device(target.id, "invite", key || undefined);
-      if (result.status !== 201) throw new ServerProblem("http", t("The server would not make a pairing code ({status}).", { status: result.status }));
-      const link = element("code", { textContent: result.link });
-      const copy = element("button", { type: "button", textContent: t("Copy link") });
-      copy.onclick = async () => {
-        try { await navigator.clipboard.writeText(result.link); copy.textContent = t("Copied"); } catch { copy.textContent = t("Copy unavailable"); }
-      };
-      invitation.replaceChildren(
-        drawQr(result.qr),
-        element("div", { className: "nsync-invite__text" }, [
-          element("p", { textContent: t("On the new device, choose Own server and paste this link, or scan the code. It works once, for 10 minutes.") }),
-          element("p", { className: "nsync-hint", textContent: key ? t("The link carries the workspace key after the #. Share it only with your own device.") : t("This device has no workspace key yet, so the new device will ask for it.") }),
-          row(t("Pairing code"), result.data.code),
-          element("div", { className: "nsync-key" }, [link, copy]),
-        ]),
-      );
-    } catch (error) {
-      failure.textContent = serverProblem(error).message;
-    } finally {
-      invite.disabled = !!hint.textContent;
-    }
-  };
-  leave.onclick = async () => {
-    leave.disabled = true;
-    failure.textContent = "";
-    try {
-      await switchTarget(sync, null);
-      render();
-    } catch (error) {
-      failure.textContent = String(error?.message ?? error);
-      leave.disabled = false;
-    }
-  };
-  if (remote.problem?.code === "revoked" || remote.problem?.code === "certificate-changed") {
-    const again = element("button", { type: "button", className: "nsync-button--primary", textContent: t("Pair again") });
-    again.onclick = () => { sync.serverSetup = { origin: target.origin }; render(); };
-    actions.append(again, check);
-  } else {
-    actions.append(invite, check);
-  }
-  actions.append(leave);
-  box.append(actions, hint, failure, invitation);
-  container.append(box);
 }
 
 function checkLinkPin(link, probe) {
   if (link?.badFingerprint) throw new ServerProblem("http", t("The link's certificate fingerprint is damaged. Copy the link again."));
   if (link?.fingerprint && probe.fingerprint !== link.fingerprint) {
-    throw new ServerProblem("certificate-changed", t("The server's certificate does not match the pairing link. Do not pair: check the address and the link."));
+    throw new ServerProblem("certificate-changed", t("The server's certificate does not match the link. Don't connect: check the address and the link."));
   }
 }
 
@@ -2929,9 +3355,9 @@ export async function pairChecked(api, state, name) {
   if (!probe || probe.origin !== origin || (link && serverOrigin(link.origin) !== origin)) throw new ServerProblem("http", t("Check the server first."));
   checkLinkPin(link, probe);
   const raw = (link?.code ?? code).toUpperCase().replace(/[-\s]/g, "");
-  if (!/^[A-Z0-9]{8}$/.test(raw)) throw new Error(t("Enter an eight-character pairing code or paste the full link."));
+  if (!/^[A-Z0-9]{8}$/.test(raw)) throw new Error(t("Type the eight-character code or paste the full link."));
   const value = raw.slice(0, 4) + "-" + raw.slice(4);
-  if (!value) throw new ServerProblem("http", t("Enter the pairing code from the server's admin page or another device."));
+  if (!value) throw new ServerProblem("http", t("Type the code from the server panel or another device."));
   const grant = await api.pair(origin, probe.fingerprint, value, name, access);
   return { grant, key: link?.key };
 }
@@ -2942,49 +3368,27 @@ export function migrationKey(stored, linked, entered) {
     if (!input) continue;
     const clean = input.toUpperCase().replace(/[-\s]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1").replace(/U/g, "V");
     if (!/^[0-9A-Z]{52}$/.test(clean) || encodeKey(decodeKey(clean)).replace(/-/g, "") !== clean)
-      throw new Error(t("Check all 52 workspace key characters, including the last one."));
+      throw new Error(t("Check all 52 characters of the encryption key, including the last one."));
   }
   const keys = [stored, linked, entered].filter(Boolean).map(value => encodeKey(decodeKey(value)));
-  if (new Set(keys).size > 1) throw new Error(t("This key differs from the key on this device. Check the workspace before pairing."));
+  if (new Set(keys).size > 1) throw new Error(t("This key differs from the key on this device. Check it before you connect."));
   return keys[0];
-}
-
-async function prepareMove(sync) {
-  if (sync.applying) await sync.running;
-  if (sync.target?.kind === "server") return [];
-  if (sync.remote.signedIn() && sync.context.storage.get("key")) {
-    const final = await sync.run();
-    if (!final || final.incomplete) throw new Error(t("Finish syncing the previous location before switching. Check the sync status and try again."));
-  }
-  const { data } = sync.context;
-  const images = mediaNamesOf((await data.sync.export()).objects);
-  if (images.length) {
-    try {
-      const missing = await data.sync.media.missing(images);
-      const present = images.find(name => !missing.includes(name));
-      if (present) await data.sync.media.read(present);
-      return missing;
-    } catch { throw new Error(t("Not all images are available. Sync the original device and allow pasted image access in Settings → Plugins → Access, then retry.")); }
-  }
-  return [];
 }
 
 // Reserve the nil UUID in v1's immutable media namespace. A sealed constant
 // survives the last device leaving and contains no workspace key or user data.
 const VAULT_CLAIM = "media/00000000-0000-0000-0000-000000000000.notible";
 
-export async function verifyDestination(remote, key, missing = [], storage) {
+export async function verifyDestination(remote, key, storage) {
   const snapshots = await remote.list();
   // A vault can still have attachments after the last device left.
-  const media = missing.length || !snapshots.length ? await remote.list(await remote.mediaFolderId()) : [];
-  const names = new Set(media.map(file => file.name));
-  if (missing.some(name => !names.has(name + ".bin"))) throw new Error(t("Not all images are available. Sync the original device and allow pasted image access in Settings → Plugins → Access, then retry."));
+  const media = !snapshots.length ? await remote.list(await remote.mediaFolderId()) : [];
   const files = snapshots.length ? snapshots : media.slice(0, 1);
   if (!files.length) {
     // Keep a generated candidate recoverable across a lost PUT response or
     // interrupted setup. Never activate it until the conditional create wins.
     const candidate = key ?? encodeKey(crypto.getRandomValues(new Uint8Array(32)));
-    if (!key) storage.set(pendingKey(remote.target), candidate);
+    if (!key) await savePairing(storage, { [pendingKey(remote.target)]: candidate }, candidate);
     const proof = await seal(decodeKey(candidate), "notible-vault-v1");
     const response = await remote.call("PUT", "blobs/" + VAULT_CLAIM, toBase64(proof), "*");
     if (response.status === 200) return candidate;
@@ -2992,311 +3396,160 @@ export async function verifyDestination(remote, key, missing = [], storage) {
     // Another device won. Only a matching key can proceed.
     files.push({ id: VAULT_CLAIM });
   }
-  if (!key) throw new Error(t("This vault already contains data. The workspace key is missing. Get a fresh link or code and the workspace key."));
+  if (!key) throw Object.assign(new Error(t("There is already data on this server. The encryption key is missing. Get a new link, or a new code and the encryption key.")), { keyProblem: "key-missing" });
   const bytes = decodeKey(key);
   for (const file of files) {
     const encrypted = await remote.download(file.id);
     try { await unseal(bytes, encrypted); }
-    catch { throw new Error(t("The workspace key does not match this vault. Check for typos. The code was used. Get a fresh link or code.")); }
+    catch { throw Object.assign(new Error(t("The encryption key does not open the data on this server. Check for typos. The code was used up. Get a new link or code.")), { keyProblem: "wrong-key" }); }
   }
   return key;
 }
 
 const pendingKey = target => "pendingVaultKey:" + target.origin + "/" + target.vault;
 
-/** "Own server": find or type the address, check the certificate, pair. */
-function serverSetup(sync, container, render) {
-  const { data, storage } = sync.context;
-  const api = data.sync.server;
-  const state = sync.serverSetup;
-  const form = element("div", { className: "nsync-server" });
-  form.append(element("p", { textContent: t("Connect to a Notible server you run yourself. It stores only encrypted data; the key stays on your devices.") }));
-
-  const keyInput = element("input", { id: "nsync-move-key", type: "password", autocomplete: "off", placeholder: t("Workspace key for an existing vault") });
-  const preview = element("p", { className: "nsync-hint" });
-  form.append(element("strong", { textContent: t("Move this workspace to your server") }), preview);
-  data.sync.export().then(snapshot => {
-    preview.textContent = t("{objects} items, {media} referenced images and {records} plugin records. Local history stays on this device.", {
-      objects: snapshot.objects.length, media: mediaNamesOf(snapshot.objects).length, records: snapshot.pluginData?.length ?? 0,
-    });
-  }, error => { preview.textContent = String(error); });
-  if (sync.target?.kind !== "server" && sync.remote.signedIn() && storage.get("key"))
-    form.append(element("p", { textContent: t("Sync all devices first, then stop editing. We will sync this device once more before switching. The old files stay in place. Only the server will sync afterwards.") }));
-
-  const joining = element("button", { type: "button", textContent: t("Join an existing vault") });
-  const first = element("button", { type: "button", textContent: t("First device") });
-  const guide = element("p");
-  function selectMode(join) {
-    state.join = join;
-    joining.setAttribute("aria-pressed", String(join));
-    first.setAttribute("aria-pressed", String(!join));
-    guide.textContent = join ? t("On the connected device, open Settings → Sync → Own server → Add a device. Paste the private link below. Or enter the address, pairing code and workspace key.") :
-      storage.get("key") ? t("Your workspace key will be reused. Next, connect your other devices with Add a device. Matching IDs merge, and conflicting edits can create a copy.") : t("First device? Enter an admin code for an empty vault. We will create a workspace key and upload your data. Save the key after pairing.");
-  }
-  selectMode(state.join ?? true);
-  joining.onclick = () => selectMode(true);
-  first.onclick = () => selectMode(false);
-  form.append(element("div", { className: "nsync-actions" }, [joining, first]), guide, element("p", { className: "nsync-hint", textContent: t("Trashed notes stay in the Trash on first join. Sync saves unsent edits as conflict copies if a note is deleted. On first join or rejoining, notes deleted on one device may return as copies. This protection applies only to notes.") }), element("p", { textContent: t("Back up this device first. Sync downloads the vault, merges by ID and uploads the result. Distinct items from both sides stay. For the same item, the newer edit wins and the older edit may become a conflict copy. Deletions sync too.") }));
-  const address = element("input", { id: "nsync-server-address", type: "text", placeholder: "https://notible.local:7443", value: state.origin ?? "", spellcheck: false, autocomplete: "off" });
-  const code = element("input", { id: "nsync-server-code", type: "text", placeholder: t("Pairing code or notible://pair link"), value: state.code ?? "", spellcheck: false, autocomplete: "off" });
-  const accessId = element("input", { id: "nsync-access-id", type: "text", placeholder: t("Client ID"), value: state.access?.id ?? "", spellcheck: false, autocomplete: "off" });
-  const accessSecret = element("input", { id: "nsync-access-secret", type: "password", placeholder: t("Client secret"), value: state.access?.secret ?? "", autocomplete: "off" });
-  const found = element("div", { className: "nsync-actions" });
-  const failure = element("p", { className: "nsync-error" });
-  failure.setAttribute("role", "alert");
-  const check = element("div", { className: "nsync-server-check" });
-
-  // Keep the original input so every submission derives its own pin and key.
-  const group = (input, size) => {
-    const clean = value => value.replace(/[-\s]/g, "").toUpperCase();
-    const before = clean(input.value.slice(0, input.selectionStart)).length;
-    const raw = clean(input.value);
-    if (!/^[A-Z0-9]*$/.test(raw)) return;
-    input.value = (raw.match(new RegExp(".{1," + size + "}", "g")) ?? []).join("-");
-    const caret = before + Math.max(0, Math.ceil(before / size) - 1);
-    input.setSelectionRange(caret, caret);
-  };
-  const count = element("span", { className: "nsync-hint", textContent: "0 / 52" });
-  const reveal = element("button", { type: "button", textContent: t("Show key") });
-  reveal.onclick = () => {
-    keyInput.type = keyInput.type === "password" ? "text" : "password";
-    reveal.textContent = keyInput.type === "password" ? t("Show key") : t("Hide key");
-  };
-  keyInput.spellcheck = false;
-  keyInput.oninput = () => {
-    group(keyInput, 5);
-    count.textContent = keyInput.value.replace(/[-\s]/g, "").length + " / 52";
-  };
-  code.oninput = () => {
-    if (parsePairLink(code.value)) selectMode(true);
-    else group(code, 4);
-    state.code = code.value;
-    code.type = code.value.includes("#") ? "password" : "text";
-  };
-  code.oninput();
-  const read = () => {
-    const link = parsePairLink(code.value);
-    if (link) {
-      if (link.badFingerprint) throw new ServerProblem("http", t("The link's certificate fingerprint is damaged. Copy the link again."));
-      address.value = link.origin;
-    }
-    state.origin = serverOrigin(address.value);
-    state.code = code.value.trim();
-    state.access = accessId.value.trim() || accessSecret.value ? { id: accessId.value.trim(), secret: accessSecret.value } : null;
-    if (!state.origin) throw new ServerProblem("http", t("Enter the server's address, for example https://notible.local:7443."));
-    return link;
-  };
-
-  const progress = element("p", { className: "nsync-hint" });
-  const pair = element("button", { type: "button", className: "nsync-button--primary", textContent: t("Pair this device") });
-  const warning = element("div");
-  const submit = async approval => {
-    warning.replaceChildren();
-    pair.disabled = true;
-    failure.textContent = "";
-    try {
-      const link = read();
-      const stored = storage.get("key");
-      const supplied = migrationKey(null, link?.key, keyInput.value.trim());
-      const key = supplied || stored;
-      if (stored && supplied && supplied !== migrationKey(stored)) {
-        if (approval?.stored !== stored || approval.key !== key || approval.code !== state.code || approval.origin !== state.origin) {
-          const confirm = element("button", { type: "button", textContent: t("Use the vault key and merge") });
-          const consent = { stored, key, code: state.code, origin: state.origin };
-          confirm.onclick = () => submit(consent);
-          warning.append(element("p", { textContent: t("Your old workspace key still protects existing Drive or folder snapshots. Save it before switching. This device will use the vault key instead and merge local notes with the vault.") }),
-            element("details", {}, [element("summary", { textContent: t("Show old workspace key") }), element("div", { className: "nsync-key" }, [element("code", { textContent: stored })])]), confirm);
-          confirm.focus();
-          return;
-        }
-      }
-      if (state.join && !key) throw new Error(t("Paste the full link or enter the workspace key before pairing."));
-      const request = { ...state };
-      progress.textContent = t("Preparing your workspace…");
-      const missing = await prepareMove(sync);
-      if (sync.serverSetup !== state) return;
-      const name = sync.deviceName() || t("Notible device");
-      const { origin, probe: checked } = request;
-      const { grant } = await pairChecked(api, request, name);
-      const next = {
-        kind: "server",
-        id: grant.id,
-        vault: grant.vault,
-        device: grant.device,
-        origin,
-        fingerprint: checked.fingerprint,
-        name: checked.info?.name ?? "",
-        version: checked.info?.version ?? "",
-        deviceName: name,
-      };
-      try {
-        const selected = await verifyDestination(new ServerRemote(api, next), key ?? storage.get(pendingKey(next)), missing, storage);
-        if (sync.serverSetup !== state) return;
-        next.moving = true;
-        if (storage.get("key") !== stored) throw new Error(t("Could not switch workspace keys safely. Check your settings and try again."));
-        await switchTarget(sync, next, selected);
-        storage.delete(pendingKey(next));
-        sync.serverSetup = null;
-      } finally {
-        if (sync.target !== next) {
-          await api.device(grant.id, "leave").catch(() => {});
-          await api.forget(grant.id).catch(() => {});
-        }
-      }
-      sync.serverDeviceName = name;
-      render();
-      sync.run().catch(() => {});
-    } catch (error) {
-      failure.textContent = serverProblem(error).message;
-    } finally {
-      progress.textContent = "";
-      pair.disabled = false;
-    }
-  };
-
-  pair.onclick = () => submit(null);
-  const probe = element("button", { type: "button", textContent: t("Check server") });
-  probe.onclick = async () => {
-    probe.disabled = true;
-    failure.textContent = "";
-    check.replaceChildren();
-    try {
-      const link = read();
-      const result = await api.probe(state.origin, state.access);
-      const info = result.info;
-      if (!info) throw new ServerProblem("http", result.status === 302 || result.status === 403
-        ? t("Something in front of the server answered instead ({status}). If it is Cloudflare Access, add a service token below.", { status: result.status })
-        : t("No Notible server answered at this address ({status}).", { status: result.status }));
-      const mismatch = protocolProblem(info);
-      if (mismatch) throw mismatch;
-      if (result.status !== 200) throw new ServerProblem("http", t("The server rejected protocol 1. Check the server address and supported protocols."));
-      if (info.onboarded === false) throw new ServerProblem("http", t("Finish setting up the server on its admin page first."));
-      checkLinkPin(link, result);
-      state.probe = result;
-      check.append(row(t("Server"), `${info.name || t("Notible server")} ${info.version}`));
-      if (result.trusted) {
-        check.append(element("p", { className: "nsync-hint", textContent: t("Its certificate is checked by a trusted authority.") }));
-      } else {
-        check.append(
-          element("p", { textContent: link?.fingerprint
-            ? t("Its own certificate matches the pairing link:")
-            : t("This server uses its own certificate. Compare this fingerprint with the one on the server's admin page or in its log. Pair only if they match:") }),
-          element("div", { className: "nsync-key nsync-fingerprint" }, [element("code", { textContent: result.fingerprint })]),
-          element("p", { className: "nsync-hint", textContent: t("Notible remembers it and stops syncing if it ever changes.") }),
-        );
-      }
-      warning.replaceChildren();
-      check.append(element("div", { className: "nsync-actions" }, [pair]), warning);
-    } catch (error) {
-      state.probe = null;
-      failure.textContent = serverProblem(error).message;
-    } finally {
-      probe.disabled = false;
-    }
-  };
-
-  const discover = element("button", { type: "button", textContent: t("Find on this network") });
-  discover.onclick = async () => {
-    discover.disabled = true;
-    found.replaceChildren(element("span", { className: "nsync-hint", textContent: t("Looking…") }));
-    try {
-      const servers = await api.discover();
-      found.replaceChildren(...(servers.length
-        ? servers.map((server) => {
-          const choose = element("button", { type: "button", textContent: `${server.name} · ${server.origin.replace(/^https:\/\//, "")}` });
-          choose.onclick = () => { address.value = server.origin; address.focus(); };
-          return choose;
-        })
-        : [element("span", { className: "nsync-hint", textContent: t("No server answered. Type its address instead. In Docker, discovery needs host networking.") })]));
-    } catch (error) {
-      found.replaceChildren(element("span", { className: "nsync-hint", textContent: String(error?.message ?? error) }));
-    } finally {
-      discover.disabled = false;
-    }
-  };
-
-  const cancel = element("button", { type: "button", textContent: t("Cancel") });
-  cancel.onclick = () => { sync.serverSetup = null; render(); };
-  const advanced = element("details", { className: "nsync-advanced", open: Boolean(state.access) });
-  advanced.append(
-    element("summary", { textContent: t("Behind Cloudflare Access") }),
-    element("p", { className: "nsync-hint", textContent: t("A service token for this device. It is stored with the device's credential in Windows Credential Manager.") }),
-    element("div", { className: "nsync-pairing-entry" }, [accessId, accessSecret]),
-  );
-  form.append(
-    element("div", { className: "nsync-actions" }, [discover]),
-    found,
-    element("label", { className: "nsync-hint", htmlFor: "nsync-server-address", textContent: t("Server address") }),
-    address,
-    element("label", { className: "nsync-hint", htmlFor: "nsync-server-code", textContent: t("Pairing code, or paste the whole link") }),
-    code,
-    element("label", { className: "nsync-hint", htmlFor: keyInput.id, textContent: t("Workspace key") }), keyInput, element("div", { className: "nsync-actions" }, [reveal, count]),
-    advanced,
-    element("div", { className: "nsync-actions" }, [probe, cancel]),
-    progress,
-    failure,
-    check,
-  );
-  container.append(form);
+const pairingFields = ["key", "syncServer", "syncFolder", "deviceName", "refreshToken", "drivePaused", "keyChange"];
+const privateField = key => pairingFields.includes(key) || key.startsWith("pendingVaultKey:");
+function pairingFailure(key) {
+  const error = new Error(key
+    ? t("Could not save or check the protected connection data. Sync is paused. Save your encryption key and restart Notible.")
+    : t("Could not save or check the protected connection data. Sync is paused. Restart Notible."));
+  Object.defineProperty(error, "recoveryKey", { value: key });
+  return error;
 }
 
-function targetControls(sync, container, render) {
-  const { data } = sync.context;
-  const folders = data.sync.folder;
-  const server = data.sync.server;
-  if (!folders && !server && !sync.target) return;
-  const controls = element("div", { className: "nsync-actions" });
-  const failure = element("span", { role: "alert" });
-  async function change(pick) {
-    if (sync.switching) return;
-    try {
-      const next = pick ? await folders.pick(false) : null;
-      if (pick && !next) return;
-      await switchTarget(sync, next);
-      render();
-    } catch (error) {
-      failure.textContent = String(error);
-      sync.setStatus("error", String(error));
-    }
-  }
-  if (sync.target && sync.target.kind !== "server") container.append(element("p", { textContent: t("Folder") + " · " + sync.target.path }));
-  if (sync.target?.kind === "server" || sync.serverSetup) {
-    // Step 01, where Google's account step sits on Drive.
-    const connected = sync.target?.kind === "server";
-    const step = element("details", { className: "nsync-step nsync-server-step", open: true });
-    step.dataset.step = "1";
-    step.append(element("summary", { className: "nsync-step__header" }, [
-      element("div", { className: "nsync-step__heading" }, [
-        element("span", { className: "nsync-step__number", textContent: "01" }),
-        element("h4", { textContent: t("Own server") }),
-      ]),
-      element("span", { className: "nsync-step__badge", textContent: !connected ? t("Not connected") : sync.remote.signedIn() ? t("Connected") : t("Needs attention") }),
-    ]));
-    if (connected) serverStatus(sync, step, render);
-    if (sync.serverSetup) serverSetup(sync, step, render);
-    container.append(step);
-    if (sync.serverSetup || connected) return;
-  }
-  if (sync.target) {
-    const drive = element("button", { type: "button", textContent: t("Use Google Drive") });
-    drive.onclick = () => change(false);
-    controls.append(drive);
-  }
-  if (folders) {
-    const pick = element("button", { type: "button", textContent: t("Choose sync folder") });
-    pick.onclick = () => change(true);
-    controls.append(pick);
-  }
-  if (server) {
-    const own = element("button", { type: "button", textContent: t("Use own server") });
-    own.onclick = () => { sync.serverSetup = {}; render(); };
-    controls.append(own);
-  }
-  controls.append(failure);
-  container.append(controls);
+export async function reconnect(context, recovery) {
+  if (!await context.ui.confirm(t("Start a new connection? Deleted notes may return as copies. You can revoke the old device in the server panel after checking the new connection."), {
+    title: t("Connect as a new device"), confirmLabel: t("Connect as a new device"),
+  })) return null;
+  const api = context.data.sync.pairing;
+  const fresh = JSON.stringify({ cacheId: crypto.randomUUID(), key: recovery.key ?? undefined });
+  await api.replace(fresh);
+  if (await api.read() !== fresh) throw pairingFailure();
+  return pairingStorage(context.storage, api);
 }
 
-// ------------------------------------------------------------------ the sync
+/** The settings screen: the panel, or the pause while this workspace needs a new connection. */
+function syncScreen(plugin, context, container, recovery) {
+  let panel;
+  const show = () => {
+    panel?.dispose();
+    panel = plugin._sync ? mountPanel(plugin._sync, container) : pausedPanel(plugin, context, container, plugin._recovery ?? recovery);
+  };
+  plugin._showScreen = show;
+  show();
+  return { dispose() { if (plugin._showScreen === show) plugin._showScreen = null; panel.dispose(); } };
+}
+
+/** NO-474: a copied workspace found while running stops Sync like one found at the start. */
+async function stopCopied(plugin, sync, context, settings) {
+  if (plugin._sync !== sync) return;
+  const message = sync.status.text;
+  const recovery = await pairingStorage(context.storage, context.data.sync.pairing).catch(() => null);
+  if (plugin._sync !== sync) return;
+  const others = plugin._disposables.filter((item) => item !== settings);
+  plugin._disposables = [];
+  plugin.onunload();
+  for (const item of others) item.dispose?.();
+  plugin._disposables = [settings];
+  plugin._recovery = { workspaceChanged: true, copied: true, key: recovery?.key ?? sync.context.storage.get("key") };
+  plugin._showScreen?.();
+  context.ui.notice(message, { timeoutMs: 15000 });
+}
+
+export async function recoverPairing(context, reset) {
+  const api = context.data.sync.pairing;
+  if (reset) {
+    // A temporary lock may have cleared since startup. Reopen normally,
+    // including the restore guard, instead of discarding readable data.
+    const readable = () => api.read().then(() => true, () => false);
+    if (await readable()) return pairingStorage(context.storage, api);
+    if (!await context.ui.confirm(t("Remove the saved connection and encryption key from this device? Your notes stay here. You may need the key from another device to open existing data."), {
+      title: t("Set up Sync again"), confirmLabel: t("Set up Sync again"), danger: true,
+    })) return null;
+    if (await readable()) return pairingStorage(context.storage, api);
+    await api.clear();
+    if (await api.read() !== "{}") throw pairingFailure();
+    // Nothing is connected now. With an earlier sync on record, the page would
+    // take this for a Google Drive that signed the device out.
+    const fresh = await pairingStorage(context.storage, api);
+    fresh.delete("lastSync");
+    return fresh;
+  }
+  return pairingStorage(context.storage, api);
+}
+
+export async function pairingStorage(legacy, api) {
+  const fields = () => [...new Set([...pairingFields, ...legacy.keys().filter(privateField)])];
+  let current;
+  async function write(next) {
+    const encoded = JSON.stringify(next);
+    if (next === null) await api.clear();
+    else await api.replace(encoded);
+    if (await api.read() !== (next === null ? "{}" : encoded)) throw pairingFailure();
+    current = JSON.parse(next === null ? "{}" : encoded);
+  }
+  const saved = await api.read();
+  if (saved === null || JSON.parse(saved)?.restoredBeforeSetup) {
+    const initial = {};
+    for (const key of fields()) {
+      const value = legacy.get(key);
+      if (value != null) initial[key] = value;
+    }
+    const change = initial.keyChange;
+    if (change && change.id !== initial.syncServer?.id) initial.key = change.previous;
+    delete initial.keyChange;
+    if (saved !== null && (JSON.parse(saved).copied || initial.key || initial.syncServer || initial.syncFolder || initial.refreshToken)) initial.workspaceChanged = true;
+    await write(initial);
+  } else current = JSON.parse(saved);
+  if (!current || typeof current !== "object" || Array.isArray(current)) throw pairingFailure();
+  // A killed WebView may replay a deletion. A verified record (even an
+  // empty one) always wins. Retry cleanup on every launch.
+  for (const key of fields()) {
+    legacy.delete(key);
+    if (legacy.get(key) != null) throw pairingFailure(current.key);
+  }
+  if (current.workspaceChanged) return { workspaceChanged: true, key: current.key, ...(saved && JSON.parse(saved)?.copied ? { copied: true } : {}) };
+  // A restored workspace never inherits the prior peer list, merge bases,
+  // folder handles or change feed cursors, even after a delayed WebView flush.
+  const local = key => current.cacheId && /^(peers$|bases:|tableBases:|serverCursor:|folderId$|mediaFolderId$|lastSync$|lastPush$|sentAt$|pendingSince$)/.test(key)
+    ? current.cacheId + ":" + key : key;
+  let queue = Promise.resolve();
+  let failed = false;
+  return {
+    get: key => privateField(key) ? current[key] : legacy.get(local(key)),
+    set: (key, value) => {
+      if (privateField(key)) throw pairingFailure();
+      legacy.set(local(key), value);
+    },
+    delete: key => {
+      if (privateField(key)) throw pairingFailure();
+      legacy.delete(local(key));
+    },
+    keys: () => [...legacy.keys().filter(key => !privateField(key)), ...Object.keys(current)],
+    get pairingFailed() { return failed; },
+    commit(changes, recoveryKey) {
+      // Serialize read-modify-write, including device-name edits. A failed
+      // readback leaves the disk state uncertain until the next launch.
+      queue = queue.then(async () => {
+        if (failed) throw pairingFailure();
+        await write(changes === null ? null : { ...current, ...changes });
+      }).catch(() => {
+        failed = true;
+        throw pairingFailure(recoveryKey ?? changes?.key);
+      });
+      return queue;
+    },
+  };
+}
+
+async function savePairing(storage, changes, recoveryKey) {
+  if (storage.commit) return storage.commit(changes, recoveryKey);
+  for (const [key, value] of Object.entries(changes)) {
+    if (value === undefined) storage.delete(key);
+    else storage.set(key, value);
+  }
+}
 
 export class Sync {
   constructor(context) {
@@ -3309,7 +3562,7 @@ export class Sync {
     this.remote = transport(context, this.target);
     this.applying = false;
     this.openObjectId = null;
-    this.status = { state: "idle", text: t("Never synchronised.") };
+    this.status = { state: "idle", text: t("Not synced yet.") };
     this.listeners = new Set();
   }
 
@@ -3358,20 +3611,35 @@ export class Sync {
 
   keyBytes() {
     const stored = this.context.storage.get("key");
-    if (!stored) throw new Error(t("This device is not paired yet."));
+    if (!stored) throw new Error(t("This device is not connected yet."));
     return decodeKey(stored);
   }
 
-  createKey() {
+  /** Refuses a second key where another device's notes are, and one that doesn't open them. */
+  async checkKey(key) {
+    if (!this.remote.signedIn()) return; // the first run checks it then
+    await checkPlaceKey(this.remote, key, ownNames(this.remote, await this.context.data.sync.export()));
+  }
+
+  async createKey() {
+    await this.checkKey(null);
     const key = encodeKey(crypto.getRandomValues(new Uint8Array(32)));
-    this.context.storage.set("key", key);
+    await savePairing(this.context.storage, { key });
     void this.forgetLineage();
     return key;
   }
 
-  usePairingKey(text) {
+  async usePairingKey(text) {
     const bytes = decodeKey(text);
-    this.context.storage.set("key", encodeKey(bytes));
+    const empty = await this.checkEmpty(this.remote, "other", { path: this.target?.path });
+    if (empty && !await this.context.ui.confirm(t("No other device has synced here yet. Start here as the first device?"))) return;
+    if (!empty) await this.checkKey(bytes);
+    const changed = this.context.storage.get("key") && this.context.storage.get("key") !== encodeKey(bytes);
+    if (changed) this.context.storage.set("checkMedia", true);
+    await savePairing(this.context.storage, { key: encodeKey(bytes) });
+    this.pushedDigest = undefined;
+    this.seen = new Map();
+    this.keyProblem = null;
     void this.forgetLineage();
   }
 
@@ -3400,40 +3668,76 @@ export class Sync {
    * carried the text successfully.
    */
   async syncMedia(snapshot, key, notes) {
-    const wanted = mediaNamesOf(snapshot.objects);
+    const owners = new Map();
+    for (const object of snapshot.objects ?? []) {
+      for (const name of mediaNamesOf([object])) {
+        if (!owners.has(name)) owners.set(name, new Set());
+        owners.get(name).add(object.title || object.id);
+      }
+    }
+    const report = (name, reason) => {
+      const title = [...owners.get(name)].join(", ");
+      (this.waiting ??= []).push({ name: title, reason: imageReason(name, reason) });
+      notes.push(t("Image waiting in {title} ({name}). {reason}", { title, name, reason }));
+    };
+    const wanted = [];
+    for (const name of owners.keys()) {
+      if (name.endsWith(".svg")) report(name, t("SVG images cannot be synced. Use a PNG copy."));
+      else wanted.push(name);
+    }
     if (!wanted.length) return { pulled: 0, pushed: 0 };
     let missing = [];
     try {
       missing = await this.context.data.sync.media.missing(wanted);
     } catch (error) {
-      notes.push(`media: ${error?.message || String(error)}`);
+      notes.push(`media: ${error?.message || String(error)}`), (this.waiting ??= []).push({ reason: "images", detail: error?.message || String(error) });
       return { pulled: 0, pushed: 0 };
     }
     const folder = await this.remote.mediaFolderId();
-    const remote = new Map((await this.remote.list(folder)).map((file) => [file.name, file.id]));
+    const listing = this.mediaListing ?? await this.remote.list(folder);
+    const remote = new Map(listing.map((file) => [file.name, file.id]));
+    const local = wanted.filter((name) => !missing.includes(name));
+    const sizes = this.remote instanceof SharedFolder ? this.context.storage.get("pictureSizes") ?? {} : null;
+    let pushed = 0, changed = false;
+    if (sizes) {
+      const here = new Set(local);
+      for (const file of listing) {
+        const name = file.name.slice(0, -4);
+        if (!here.has(name) || !/^size:\d+$/.test(file.modifiedTime) || file.modifiedTime === "size:" + sizes[name]) continue;
+        try {
+          if (await checkFolderPicture(this, key, name, file, sizes)) pushed++;
+          changed = true;
+        } catch (error) { report(name, error?.message || String(error)); }
+      }
+    }
+    try { await resendImages(this, key, local, remote, folder); }
+    catch (error) { notes.push(`media: ${error?.message || String(error)}`), (this.waiting ??= []).push({ reason: "images", detail: error?.message || String(error) }); }
 
     let pulled = 0;
     for (const name of missing) {
       this.remote.checkActive?.();
       const id = remote.get(`${name}.bin`);
-      // Not on Drive yet: the machine that pasted it has not run a cycle
-      // since. Nothing is wrong and nothing needs saying.
-      if (!id) continue;
+      if (!id) {
+        report(name, t("The image file is missing."));
+        continue;
+      }
       try {
         // `seal` JSON-encodes its payload, so what comes back out is the
         // base64 string that went in.
-        const base64 = await unseal(key, await this.remote.download(id));
+        const bytes = await this.remote.download(id);
+        const base64 = await unseal(key, bytes);
         await this.context.data.sync.media.write(name, base64);
+        if (sizes) { sizes[name] = bytes.length; changed = true; }
         pulled += 1;
       } catch (error) {
-        notes.push(`${name}: ${error?.message || String(error)}`);
+        report(name, error?.message || String(error));
       }
     }
 
-    let pushed = 0;
     const present = wanted.filter((name) => !missing.includes(name) && !remote.has(`${name}.bin`));
     const progress = () => {
       if (!present.length || !this.remote.onWait) return;
+      this.progress = { sent: pushed, total: present.length };
       this.imageProgress = t("Images sent: {sent} of {total}.", { sent: pushed, total: present.length });
       this.setStatus("busy", this.imageProgress);
     };
@@ -3442,21 +3746,44 @@ export class Sync {
       this.remote.checkActive?.();
       try {
         const base64 = await this.context.data.sync.media.read(name);
-        await this.remote.upload(`${name}.bin`, await seal(key, base64), undefined, folder);
+        const bytes = await seal(key, base64);
+        await this.remote.upload(`${name}.bin`, bytes, undefined, folder);
+        if (sizes) { sizes[name] = bytes.length; changed = true; }
         pushed += 1;
         progress();
       } catch (error) {
-        // The likeliest cause by far: the user has not switched image
-        // reading on. Say it once, not once per file.
-        notes.push(t("images not sent: {reason}", { reason: error?.message || String(error) }));
-        break;
+        const reason = error?.message || String(error);
+        report(name, reason);
+        if (reason.includes("Reading pasted images is switched off")) break;
       }
     }
+    if (changed) this.context.storage.set("pictureSizes", sizes);
     return { pulled, pushed };
   }
 
+  async checkEmpty(remote, role, location) {
+    if (role !== "other" || !remote.signedIn()) return null;
+    const { deviceId, installation } = await this.context.data.sync.export();
+    return emptyPlace(await remote.list(), deviceId, role, location, installation);
+  }
+
+  /** `[{ name, reason }]` of the last run, for the page's `unread`. */
+  unread = [];
+
+  ignoreUnread() { ignoreUnread(this); }
+
+  keepOldPlace() {
+    const move = this.placeProblem;
+    if (move?.code === "moved") this.context.storage.set("keptMove:" + move.device, move.time);
+    this.placeProblem = null;
+  }
+
   async run() {
-    if (this.applying || this.switching) return null;
+    if (this.context.storage.pairingFailed) {
+      this.setStatus("error", pairingFailure().message);
+      return null;
+    }
+    if (this.applying || this.switching || this.copied) return null;
     this.applying = true;
     // SYNC-MERGE-A (Hive #5): forgetLineage waits on this; it settles in the finally below and never rejects.
     this.running = new Promise((resolve) => { this.release = resolve; });
@@ -3464,9 +3791,13 @@ export class Sync {
     // merges already committed when a later step (export, media, upload) fails.
     const events = [];
     try {
-      this.setStatus("busy", t("Synchronising…"));
+      this.pageError = this.progress = this.retryAt = null;
+      this.waiting = [];
+      this.setStatus("busy", t("Syncing…"));
+      this.keyProblem = null;
       this.imageProgress = "";
       if (this.remote instanceof ServerRemote) this.remote.onWait = seconds => {
+        if (this.progress) this.progress.waitUntil = Date.now() + seconds * 1000;
         this.setStatus("busy", [this.imageProgress, t("Waiting for the server. Transfer continues in {seconds} s.", { seconds })].filter(Boolean).join(" "));
       };
       const started = Date.now();
@@ -3474,11 +3805,16 @@ export class Sync {
       const local = await this.context.data.sync.export();
       const files = await this.remote.list();
       // A server names each device's file by its server device id.
-      const mine = this.remote.ownName?.() ?? `device-${local.deviceId}.json`;
+      const names = ownNames(this.remote, local);
+      const [mine] = names;
 
+      const returns = await checkMoves(this, key, local);
+      const ownFile = files.find((file) => file.name === mine);
+      const unchanged = await isOurLast(this, key, ownFile, local.installation);
       let pulled = 0;
       let skipped = 0;
       let incomplete = false;
+      const waiting = new Map();
       let conflicts = 0;
       // This device's objects as they stand, kept current as each peer is
       // applied, so the next peer's conflicts are judged against the result.
@@ -3502,59 +3838,88 @@ export class Sync {
       // SYNC-MERGE-A (Hive #5): lineage, loaded once per plugin start.
       // `lin` is held for the whole run: forgetLineage may null this.merge mid-run.
       const lin = (this.merge ??= await openLineage(this.context.store, local.objects));
+      const others = (list) => list.filter(file => !names.includes(file.name) && SNAPSHOT_FILE.test(file.name));
       const io = {
         deviceName: this.deviceName() || "",
         copyLabel,
         localById,
-        knownPeers: Object.keys(peers),
         peerBases: id => this.context.storage.get("bases:" + id),
-        readPublished: async () => {
-          const own = files.find(file => file.name === mine);
-          if (!own) return [];
-          const bytes = await this.remote.download(own.id);
-          try {
-            const snapshot = validateSnapshot(await unseal(key, bytes), types);
-            if (snapshot.deviceId === local.deviceId) return snapshot.objects;
-          } catch { /* No readable evidence of a prior send. Repair on upload. */ }
-          this.pushedDigest = undefined;
-          return [];
-        },
+        unread: unreadDevices(others(files), peers, this.seen),
         apply: (input) => this.context.data.sync.apply({ cursor: local.cursor, ...input }),
         exportById: async (ids) => new Map((await this.context.data.sync.export()).objects.filter((o) => ids.has(o.id)).map((o) => [o.id, o])),
       };
       let merged = 0;
+      const unread = unreadFiles(this, peers);
+      let opened = 0;
+      let refused = false;
+      let putOff = false; // a snapshot waits for the next sync (NO-508)
 
-      for (const file of files) {
-        if (file.name === mine) continue;
+      // Files read once more at the end, when the others may settle a deletion (NO-508).
+      const queue = [...files], later = new Set();
+      for (const file of queue) {
+        if (names.includes(file.name) || !SNAPSHOT_FILE.test(file.name)) continue;
         if (file.modifiedTime && this.seen.get(file.id) === file.modifiedTime) continue;
         // One peer failing -- unreadable, or refused by the database -- must
         // not stop the others or this device's own push, and must never be
         // read as "that device deleted everything".
         try {
-          const raw = await unseal(key, await this.remote.download(file.id));
+          const raw = await openSnapshot(this.remote, key, file, unread.patient(file));
+          opened += 1;
           const validated = { ...validateSnapshot(raw, types), ...readLineage(raw) };
+          // NO-474: two copies of one Notible folder. Both see the other's
+          // file; the marks decide which one pauses.
+          if (validated.deviceId === local.deviceId && foreignMark(raw, local.installation) && local.installation > raw.installation) await pauseCopied(this);
           // NO-383: a file left by an earlier pairing of this same device
           // (a re-pair, a server restore) is never applied to itself, and
           // one device's older file never overrides its newer one.
+          const self = validated.deviceId === local.deviceId;
+          validated.deviceId = peerIdOf(peers, raw, file);
           const known = peers[validated.deviceId];
-          if (validated.deviceId === local.deviceId
+          if (self
             || (known?.file && known.file !== file.id && (known.writtenAt ?? 0) > (validated.writtenAt ?? 0))) {
             this.seen.set(file.id, file.modifiedTime);
+            continue;
+          }
+          if (!later.has(file) && queue.at(-1) !== file && othersFirst(io, validated, this.context.storage.get(`bases:${validated.deviceId}`) ?? {})) {
+            later.add(file);
+            queue.push(file);
+            continue;
+          }
+          if (await mustWait(io, validated, this.context.storage.get(`bases:${validated.deviceId}`) ?? {}, file, others(files), async () => others(await this.remote.list()), this.waited ??= new Set())) {
+            this.waiting.push({ name: validated.deviceName, reason: "changing" });
+            putOff = incomplete = true;
+            notes.push(t("Other devices were syncing at the same moment"));
             continue;
           }
           peers[validated.deviceId] = {
             name: validated.deviceName || peers[validated.deviceId]?.name || "",
             writtenAt: validated.writtenAt,
             file: file.id,
+            mark: raw.installation ?? known?.mark,
+            version: peers[validated.deviceId]?.file === file.id ? peers[validated.deviceId].version : undefined,
           };
-          if (validated.rejected.length) incomplete = true;
-          if (validated.rejected.length) notes.push(`${file.name}: skipped ${validated.rejected.length} object${validated.rejected.length === 1 ? "" : "s"}`);
+          for (const row of validated.waiting) {
+            const title = isString(row.title) && row.title.trim() ? row.title : row.id;
+            waiting.set(row.id, t("Waiting for {plugin} to open {title}.", {
+              plugin: typePlugins.get(row.type)?.[0] ?? row.type.slice(0, 100), title: title.slice(0, 160),
+            }));
+          }
+          const invalid = validated.rejected.length - validated.waiting.length;
+          const left = notTaken(raw, validated.rejected.length, types, validated.deviceName, local);
+          const late = clockText(left);
+          if (late) notes.unshift(late);
+          this.waiting.push(...left);
+          if (invalid) {
+            incomplete = true;
+            notes.push(`${file.name}: skipped ${invalid} object${invalid === 1 ? "" : "s"}`);
+          }
           const { apply, deferred } = planApply(validated, this.openObjectId);
           if (this.target?.moving && deferred.length && !skipped) {
             const held = deferred[0];
             const title = local.objects.find(item => item.id === held.id)?.title || held.title || held.id;
-            notes.unshift(t("“{title}” is open. Save your changes, open a different note (create a new one if needed), then return to Sync and choose Synchronise now.", { title }));
+            notes.unshift(t("“{title}” is open. Open a different note (create a new one if needed), then return to Sync and choose Continue.", { title }));
           }
+          for (const row of deferred) this.waiting.push({ id: row.id, name: local.objects.find((item) => item.id === row.id)?.title || row.title, reason: "open" });
           skipped += deferred.length;
           const result = await pullPeer(lin, io, {
             validated,
@@ -3563,13 +3928,16 @@ export class Sync {
             bases: this.context.storage.get(`bases:${validated.deviceId}`) ?? {},
             tables: this.context.storage.get(`tableBases:${validated.deviceId}`) ?? {},
           });
+          if (result.copyFailed) this.waiting.push({ name: validated.deviceName, reason: "copy" });
           if (result.copyFailed) notes.push(t("Could not verify the conflict copy. The original note is still on this device."));
           pulled += result.applied;
           const rejectedData = validated.pluginDataSkipped + result.pluginDataRejected.length;
           if (rejectedData || deferred.length || result.retry) incomplete = true;
           if (rejectedData) notes.push(t("Skipped plugin data records: {count}", { count: rejectedData }));
           const quota = result.pluginDataRejected.some(row => row.reason === "quota");
+          if (rejectedData) this.waiting.push({ name: validated.deviceName, reason: quota ? "space" : "rejected" });
           if (quota) notes.push(t("Free space in plugin data to sync the remaining records."));
+          for (const event of result.events) if (event.kind === "copy") this.waiting.push({ id: event.copyId, name: event.title, reason: "conflict" });
           conflicts += result.conflicts;
           merged += result.merged;
           notes.push(...result.notes);
@@ -3581,18 +3949,30 @@ export class Sync {
           // Held back (open note) or lost to a newer local edit: offer again.
           // A migration retries the previous transport before switching targets.
           // Never let an unchanged, partially rejected peer pass that retry.
-          if (!deferred.length && !result.retry && !rejectedData && !validated.rejected.length) {
+          if (!deferred.length && !result.retry && !rejectedData && !validated.rejected.length && !late) {
             this.seen.set(file.id, file.modifiedTime);
+            peers[validated.deviceId].version = file.modifiedTime;
           }
         } catch (error) {
-          incomplete = true;
+          if (error.copied || placeFailed(error)) throw error;
+          if (error.unread) { if (!unread.add(file, error)) continue; }
+          else {
+            refused = true;
+            this.waiting.push({ name: peerOfFile(peers, file)?.name, reason: "refused", detail: error?.message || String(error) });
+          }
           if (this.target?.moving && !io.pendingDeletions?.size) throw error;
           notes.push(`${file.name}: ${error?.message || String(error)}`);
         }
       }
-      // Only a failed download of our own snapshot blocks replacing it.
-      // Propagate the original transport error instead of hiding its cause.
-      await io.published;
+      if (!this.target?.moving) await unread.finish(() => this.remote.list());
+      if (refused || (this.target?.moving ? unread.found.size : this.unread.length)) incomplete = true;
+      // A key that opens nothing here, on a device that never sent anything
+      // under it: stop before a second key takes hold in this place.
+      if (!opened && [...unread.found.values()].some((item) => item.reason === "key")) {
+        const own = ownFile ?? files.find((file) => names.includes(file.name));
+        const opens = own && await openSnapshot(this.remote, key, own).then(() => true, (error) => { if (error.unread) return false; throw error; });
+        if (!opens) throw keyProblem("wrong-key");
+      }
       const held = io.pendingDeletions;
       this.context.storage.set("peers", peers);
 
@@ -3602,14 +3982,12 @@ export class Sync {
       const beforeMedia = notes.length;
       const media = await this.syncMedia(fresh, key, notes);
       this.remote.checkActive?.();
-      if (notes.length !== beforeMedia) incomplete = true;
+      const pendingImages = notes.length !== beforeMedia;
       if (this.target?.moving) {
-        const wanted = mediaNamesOf(fresh.objects);
-        if (wanted.length && (await this.context.data.sync.media.missing(wanted)).length) throw new Error(t("Not all images are available. Sync the original device and allow pasted image access in Settings → Plugins → Access, then retry."));
-        if (incomplete && !held?.size) throw new Error([t("First transfer incomplete. Review the sync details before adding another device."), ...notes].join(" "));
+        if (incomplete && !held?.size) throw Object.assign(new Error([t("First transfer incomplete. Review the sync details before adding another device."), ...notes].join(" ")), { unfinished: true });
       }
       const deviceName = this.deviceName();
-      const lineage = await pushLineage(lin, fresh.objects, deviceName, held);
+      const lineage = await pushLineage(lin, fresh.objects, deviceName, held, fresh.tombstones);
       const payload = {
         conflicts: fresh.conflicts ?? [],
         objects: fresh.objects,
@@ -3620,23 +3998,23 @@ export class Sync {
         ...lineage,
       };
       const digest = await digestOf({ deviceName, ...payload });
-      const existing = files.find((file) => file.name === mine)?.id;
-      // Same content as this device's last upload (and the file is still
-      // there): nothing to send. Memory only, so every start pushes once.
-      const pushed = !existing || digest !== this.pushedDigest;
+      // Same content as this device's last upload, and that upload is still
+      // what the place holds: nothing to send. Memory only, so every start pushes once.
+      const pushed = !unchanged || digest !== this.pushedDigest;
       if (pushed) {
-        const sealed = await seal(key, { v: SNAPSHOT_VERSION, deviceId: fresh.deviceId, deviceName, writtenAt: Date.now(), ...payload });
-        await this.remote.upload(mine, sealed, existing);
+        await sendOwn(this, key, mine, { v: SNAPSHOT_VERSION, deviceId: fresh.deviceId, installation: fresh.installation, deviceName, writtenAt: Date.now(), ...payload }, ownFile);
         this.pushedDigest = digest;
         this.context.storage.set("lastPush", Date.now());
       }
-      if (held?.size) throw new Error([t("A local note was held back. Try synchronising again."), ...notes].join(" "));
+      if (held?.size) throw new Error([t("A local note was held back. Sync again."), ...notes].join(" "));
 
       if (this.target?.moving) {
+        await savePairing(this.context.storage, { syncServer: { ...this.target, moving: false } });
         this.target.moving = false;
-        this.context.storage.set("syncServer", this.target);
       }
+      await withdrawMoves(this.remote, key, returns);
       this.context.storage.set("lastSync", Date.now());
+      this.context.storage.set("sentAt", started);
       if ((this.context.storage.get("pendingSince") ?? Infinity) <= started) this.context.storage.delete("pendingSince");
       const detail = [
         pluralText(t, CHANGES_IN, pulled, this.context.i18n?.locale, { count: pulled }),
@@ -3647,15 +4025,25 @@ export class Sync {
         media.pushed ? pluralText(t, IMAGES_OUT, media.pushed, this.context.i18n?.locale, { count: media.pushed }) : null,
         skipped ? pluralText(t, HELD_BACK, skipped, this.context.i18n?.locale, { count: skipped }) : null,
       ].filter(Boolean).join(", ");
-      this.setStatus("ok", `${detail}.${notes.length ? ` ${notes.join(" ")}` : ""}`);
-      return { pulled, skipped, notes, events, media, pushed, conflicts, incomplete };
+      for (const message of waiting.values()) notes.push(message);
+      this.lastResult = detail;
+      if (this.unread.length) this.setStatus("error", `${unreadText(this.unread)} ${detail}.`);
+      else if (refused) this.setStatus("error", `${t("Not everything is synced. Changes from another device were refused here.")} ${notes.join(" ")}`);
+      else this.setStatus(putOff || waiting.size || pendingImages || clockText(this.waiting) ? "error" : "ok", `${detail}.${notes.length ? ` ${notes.join(" ")}` : ""}`);
+      return { pulled, skipped, notes, events, media, pushed, conflicts, incomplete, pendingImages };
     } catch (error) {
+      this.pageError = error;
+      this.keyProblem = error?.keyProblem ?? null;
+      if (error?.retryDrive === this.remote) this.retryDrive?.(this.remote);
+      if (this.target?.path) this.placeProblem = folderProblem(error, this.target.path, !!this.remote.listedMedia) ?? this.placeProblem;
       this.setStatus("error", error.message || String(error));
       throw error;
     } finally {
+      this.mediaListing = null;
       this.applying = false;
       if (this.remote instanceof ServerRemote) this.remote.onWait = null;
       this.release();
+      if (this.copied) this.onCopied?.();
       try { this.notifyMerges(events); } catch (error) { console.warn("[sync] merge notice failed", error); }
     }
   }
@@ -3663,488 +4051,1847 @@ export class Sync {
 
 // ----------------------------------------------------------------------- UI
 
-const styles = `
-/*
- * Written on the PUBLIC token contract (--notible-*), with no colour literals
- * anywhere. The previous version fell back to its own hexes — including a
- * green accent — so on any host that had not defined the deprecated
- * unprefixed aliases this panel rendered in colours Notible does not own.
- *
- * The visual rules are the app's: an outline instead of a fill, no coloured
- * ribbon, no card-inside-a-card, and no title (the settings navigation
- * already names this screen).
- */
-.nsync {
-  display: grid;
-  gap: 14px;
-  max-width: 100%;
-  color: var(--notible-text);
+// <sync-page>
+// SYNC-PAGE (NO-479): the Sync settings page shared by Notible Sync and Sync
+// Simple (variant C of NO-464). This file is the source;
+// `node scripts/sync-page-inline.mjs` copies it into a main.js between the
+// sync-page markers. Pure UI: no imports, nothing about storage, keys or the
+// network. The caller hands in a plain state and a set of actions, described
+// in sync-page.md; everything the user reads is decided here.
+export const syncPage = (() => {
+  const CSS = `
+.spage { display: grid; gap: 16px; max-width: 760px; min-width: 0; color: var(--notible-text); font-size: 13.5px; line-height: 1.5; }
+/* Core gives a plugin dialog no padding or scrolling of its own. */
+.spage[data-dialog] { box-sizing: border-box; flex: 0 1 auto; width: min(560px, calc(100vw - 50px)); min-height: 0; gap: 12px; padding: 16px; overflow: auto; }
+.spage h3, .spage h4, .spage p, .spage ul, .spage ol { margin: 0; padding: 0; }
+.spage ul, .spage ol { list-style: none; }
+.spage h3 { color: var(--notible-text); font-size: 18px; line-height: 1.3; font-weight: 650; overflow-wrap: anywhere; }
+.spage h3:focus { outline: none; }
+.spage h4 { color: var(--notible-muted); font-size: 13px; font-weight: 600; }
+.spage p, .spage small, .spage label { color: var(--notible-muted); font-size: 13px; line-height: 1.5; }
+.spage small { display: block; font-size: 12.5px; line-height: 1.45; }
+.spage b { color: var(--notible-text); font-weight: 600; }
+.spage svg.spage-i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.spage [hidden] { display: none; }
+.spage-part { display: grid; gap: 10px; min-width: 0; }
+.spage-acts { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
+.spage-acts .spage-gap { flex: 1; }
+.spage-foot { padding-top: 12px; border-top: 1px solid var(--notible-border-subtle); }
+.spage button.nb-button[aria-disabled="true"] { opacity: .55; cursor: progress; }
+.spage button.spage-link { display: inline-flex; gap: 6px; align-items: center; justify-self: start; min-height: 28px; border: 0; padding: 2px 0; background: transparent; color: var(--notible-accent); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; text-align: left; }
+.spage button.spage-link:hover { text-decoration: underline; }
+.spage :is(.spage-link, .spage-row--open, .spage-tile, .spage-input, h3):focus-visible { outline: 2px solid var(--notible-accent); outline-offset: 2px; border-radius: 8px; }
+.spage-map { display: flex; align-items: stretch; }
+.spage-tile { box-sizing: border-box; display: grid; flex: 1 1 0; justify-items: center; align-content: start; gap: 3px; min-width: 0; padding: 13px 12px; border: 1px solid var(--notible-border); border-radius: 12px; background: transparent; color: var(--notible-text); font: inherit; text-align: center; }
+button.spage-tile { cursor: pointer; }
+button.spage-tile:hover:not(:disabled) { background: var(--notible-hover); }
+button.spage-tile:disabled { cursor: not-allowed; opacity: .6; }
+.spage-tile[aria-pressed="true"] { border-color: var(--notible-accent); background: var(--notible-selected-soft); }
+.spage-tile b { max-width: 100%; font-size: 13.5px; line-height: 1.3; overflow-wrap: anywhere; }
+.spage-tile small { max-width: 100%; overflow-wrap: anywhere; }
+.spage .spage-tile > svg.spage-i { width: 25px; height: 25px; margin-bottom: 3px; color: var(--notible-accent); }
+.spage-tile .spage-more { color: var(--notible-accent); font-weight: 500; }
+.spage-tile[data-empty] { border-style: dashed; }
+.spage .spage-tile[data-empty] > svg.spage-i { color: var(--notible-faint); }
+.spage-map[data-small] .spage-tile { grid-template-columns: auto minmax(0, 1fr); column-gap: 11px; justify-items: start; align-content: center; padding: 8px 12px; text-align: left; }
+.spage .spage-map[data-small] .spage-tile > svg.spage-i { grid-row: 1 / 3; width: 22px; height: 22px; margin: 0; align-self: center; }
+.spage-wire { position: relative; display: grid; flex: 0 0 46px; place-items: center; color: var(--notible-faint); }
+.spage-wire::before { content: ""; position: absolute; left: 4px; right: 4px; top: 50%; border-top: 2px dashed currentColor; }
+.spage-wire svg.spage-i { position: relative; padding: 1px; border-radius: 50%; background: var(--notible-background); }
+.spage-wire[data-tone="ok"] { color: var(--notible-success); }
+.spage-wire[data-tone="busy"] { color: var(--notible-accent); }
+.spage-wire[data-tone="warn"] { color: var(--notible-warning); }
+.spage-wire[data-tone="bad"] { color: var(--notible-danger); }
+.spage-wire:is([data-tone="ok"], [data-tone="busy"], [data-tone="warn"])::before { border-top-style: solid; }
+.spage-status { display: flex; gap: 12px; align-items: center; }
+.spage-status > div { flex: 1; min-width: 0; }
+.spage-status strong { display: block; color: var(--notible-text); font-size: 16px; line-height: 1.35; font-weight: 650; }
+.spage .spage-status > svg.spage-i { width: 24px; height: 24px; }
+.spage-status[data-tone="ok"] > svg { color: var(--notible-success); }
+.spage-status[data-tone="busy"] > svg { color: var(--notible-accent); }
+.spage-status[data-tone="warn"] > svg { color: var(--notible-warning); }
+.spage-status[data-tone="bad"] > svg { color: var(--notible-danger); }
+.spage-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.spage-two .spage-tile { padding: 22px 16px; gap: 6px; }
+.spage .spage-two .spage-tile > svg.spage-i { width: 32px; height: 32px; }
+.spage-two .spage-tile b { font-size: 15px; }
+.spage-others { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.spage-others .spage-tile { grid-template-columns: auto minmax(0, 1fr); column-gap: 11px; justify-items: start; align-content: center; text-align: left; }
+.spage .spage-others .spage-tile > svg.spage-i { grid-row: 1 / 3; width: 22px; height: 22px; margin: 0; align-self: center; }
+.spage-note { display: grid; gap: 7px; padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--notible-danger) 50%, transparent); border-radius: 12px; }
+.spage-note[data-tone="warn"] { border-color: color-mix(in srgb, var(--notible-warning) 55%, transparent); }
+.spage-note[data-tone="info"] { border-color: var(--notible-border); }
+.spage-note strong { display: flex; gap: 9px; align-items: flex-start; color: var(--notible-text); font-size: 15px; line-height: 1.35; font-weight: 650; }
+.spage-note strong > svg { margin-top: 1px; color: var(--notible-danger); }
+.spage-note[data-tone="warn"] strong > svg { color: var(--notible-warning); }
+.spage-note[data-tone="info"] strong > svg { color: var(--notible-accent); }
+.spage-note .spage-acts { margin-top: 5px; }
+.spage p.spage-safe { display: flex; gap: 8px; color: var(--notible-text); }
+.spage-safe > svg { margin-top: 1px; color: var(--notible-success); }
+.spage-list { display: grid; gap: 8px; }
+.spage-list > li { display: flex; gap: 10px; color: var(--notible-text); font-size: 13px; line-height: 1.5; }
+.spage-list > li > span { min-width: 0; overflow-wrap: anywhere; }
+.spage-list > li > svg { margin-top: 1px; color: var(--notible-success); }
+.spage-list > li[data-tone="warn"] > svg { color: var(--notible-warning); }
+.spage-list > li[data-tone="muted"] > svg { color: var(--notible-faint); }
+.spage-steps { counter-reset: step; display: grid; gap: 7px; }
+.spage-steps > li { display: flex; gap: 10px; color: var(--notible-text); font-size: 13px; line-height: 1.55; }
+.spage-steps > li::before { counter-increment: step; content: counter(step); display: grid; flex: none; place-items: center; width: 20px; height: 20px; border: 1px solid var(--notible-border); border-radius: 50%; color: var(--notible-muted); font-size: 12px; }
+.spage-rows { display: grid; }
+.spage-row { box-sizing: border-box; display: flex; gap: 14px; align-items: center; width: 100%; min-height: 54px; padding: 10px 2px; border: 0; border-top: 1px solid var(--notible-border-subtle); background: transparent; color: var(--notible-text); font: inherit; text-align: left; }
+.spage-rows > :first-child, .spage-rows > :first-child > .spage-row { border-top: 0; }
+.spage-row > span:first-child, .spage-row > div:first-child { flex: 1; min-width: 0; }
+.spage-row b { display: block; font-size: 13.5px; overflow-wrap: anywhere; }
+button.spage-row { cursor: pointer; }
+button.spage-row:hover { background: var(--notible-hover); }
+.spage-row > svg { color: var(--notible-faint); transition: transform 150ms ease; }
+.spage-row[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.spage-inside { display: grid; gap: 10px; padding: 0 2px 14px; }
+.spage-facts { display: grid; }
+.spage-facts > div { display: grid; grid-template-columns: minmax(110px, 170px) minmax(0, 1fr); gap: 12px; padding: 6px 0; border-top: 1px solid var(--notible-border-subtle); font-size: 13px; }
+.spage-facts dt { color: var(--notible-muted); }
+.spage-facts dd { margin: 0; overflow-wrap: anywhere; }
+.spage-field { display: grid; gap: 5px; }
+.spage-field > label { display: flex; justify-content: space-between; gap: 10px; color: var(--notible-text); font-weight: 600; }
+.spage-field > label > span { color: var(--notible-muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.spage-field > div { display: flex; gap: 8px; }
+.spage-bad { color: var(--notible-danger) !important; }
+.spage input.spage-input { box-sizing: border-box; flex: 1; width: 100%; min-width: 0; height: 36px; padding: 0 11px; border: 1px solid var(--notible-border); border-radius: 8px; background: var(--notible-background); color: var(--notible-text); font: inherit; font-size: 13.5px; }
+.spage input.spage-input::placeholder { color: var(--notible-faint); }
+.spage input.spage-input[aria-invalid="true"] { border-color: var(--notible-danger); }
+.spage input.spage-input[data-mono] { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+.spage input.spage-input[type="number"] { flex: none; width: 58px; padding: 0 6px; text-align: center; }
+.spage input.spage-input[data-name] { flex: none; width: min(210px, 45%); }
+.spage-key { padding: 10px 12px; border: 1px solid var(--notible-border); border-radius: 9px; color: var(--notible-text); font: 12.5px/1.55 ui-monospace, "Cascadia Code", Consolas, monospace; letter-spacing: .03em; overflow-wrap: anywhere; user-select: all; }
+.spage label.spage-opt { display: flex; gap: 13px; align-items: center; padding: 11px 14px; border: 1px solid var(--notible-border); border-radius: 11px; color: var(--notible-text); cursor: pointer; }
+.spage label.spage-opt:hover { background: var(--notible-hover); }
+.spage label.spage-opt:has(input:checked) { border-color: var(--notible-accent); background: var(--notible-selected-soft); }
+.spage-opt > span { flex: 1; min-width: 0; }
+.spage-opt b { display: block; font-size: 14px; }
+.spage-opt > svg { color: var(--notible-muted); }
+.spage-bar { height: 6px; overflow: hidden; border-radius: 6px; background: var(--notible-hover); }
+.spage-bar > i { display: block; height: 100%; border-radius: 6px; background: var(--notible-accent); transition: width 200ms ease; }
+.spage-path { display: inline-flex; flex-wrap: wrap; gap: 3px; align-items: center; color: var(--notible-text); font-weight: 600; }
+.spage .spage-path svg.spage-i { width: 13px; height: 13px; }
+.spage-qr { width: 176px; height: 176px; border: 1px solid var(--notible-border); border-radius: 8px; }
+@media (max-width: 760px) {
+  .spage-two, .spage-others { grid-template-columns: 1fr; }
+  .spage-row { flex-wrap: wrap; }
 }
-.nsync-shell { display: grid; gap: 12px; }
-/* Each step is a disclosure: finished setup collapses to its header, the
-   parts you actually use stay open. Header doubles as the summary. */
-.nsync-step > summary { list-style: none; cursor: pointer; }
-.nsync-step > summary::-webkit-details-marker { display: none; }
-.nsync-step > summary::after { content: ""; flex: none; width: 6px; height: 6px; margin: 0 3px 0 4px; border-right: 1.5px solid var(--notible-faint); border-bottom: 1.5px solid var(--notible-faint); transform: rotate(-45deg); transition: transform 150ms ease; }
-.nsync-step[open] > summary::after { transform: translateY(-2px) rotate(45deg); }
-.nsync-step:not([open]) { gap: 0; }
-.nsync-lead { margin: 0; max-width: 66ch; color: var(--notible-muted); font-size: 13px; line-height: 1.55; }
-.nsync-summary {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--notible-border);
-  color: var(--notible-muted);
-  font-size: 13px;
-}
-.nsync-summary__dot {
-  width: 8px;
-  height: 8px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: var(--notible-border);
-}
-/* Three states, three colours, all from the public contract: --notible-success
-  is Notible's own muted sage — a healthy sync should read as calm, not as a
-   traffic light. Work in progress borrows the accent; trouble is the same red
-   the rest of the app uses for it. */
-.nsync-summary[data-state="ok"] { color: var(--notible-success); }
-.nsync-summary[data-state="busy"] { color: var(--notible-accent); }
-.nsync-summary[data-state="error"] { color: var(--notible-danger); }
-.nsync-summary[data-state="ok"] .nsync-summary__dot { background: var(--notible-success); }
-.nsync-summary[data-state="busy"] .nsync-summary__dot { background: var(--notible-accent); }
-.nsync-summary[data-state="error"] .nsync-summary__dot { background: var(--notible-danger); }
-.nsync-body { display: grid; }
-/* No card per step — a hairline between rows, the way Core's own settings
-   list reads. The chevron and the status word share the right edge. */
-.nsync-step {
-  display: grid;
-  gap: 10px;
-  padding: 13px 0;
-  border-top: 1px solid var(--notible-border-subtle, var(--notible-border));
-}
-.nsync-step:first-of-type { border-top: 0; }
-.nsync-step__header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.nsync-step__heading { display: flex; align-items: baseline; gap: 9px; min-width: 0; }
-/* The step number orders the setup; it is not decoration, so it stays quiet
-   rather than wearing the accent colour. */
-.nsync-step__number { color: var(--notible-faint); font-size: 12px; font-variant-numeric: tabular-nums; }
-.nsync-step h4 { margin: 0; color: var(--notible-text); font-size: 14px; line-height: 1.2; }
-.nsync-step__badge { flex: 0 0 auto; margin-left: auto; color: var(--notible-muted); font-size: 12px; }
-.nsync-step p { max-width: 66ch; margin: 0; color: var(--notible-muted); font-size: 13px; line-height: 1.55; }
-.nsync-actions,
-.nsync-row { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
-.nsync button {
-  min-height: 32px;
-  padding: 6px 11px;
-  border: 1px solid var(--notible-border);
-  border-radius: 7px;
-  background: transparent;
-  color: var(--notible-text);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-  transition: background-color 160ms ease, border-color 160ms ease;
-}
-.nsync button:hover:not(:disabled) { border-color: var(--notible-accent); background: var(--notible-hover); }
-.nsync button:focus-visible,
-.nsync input:focus-visible { outline: 2px solid var(--notible-accent); outline-offset: 2px; }
-.nsync button[aria-pressed="true"] { border-color: var(--notible-accent); color: var(--notible-accent); font-weight: 650; }
-.nsync #nsync-move-key[type="text"] { max-width: none; font: 11px monospace; letter-spacing: 0; }
-.nsync button:disabled { cursor: not-allowed; opacity: .46; }
-.nsync .nsync-button--primary {
-  border-color: var(--notible-accent);
-  background: var(--notible-accent);
-  color: var(--notible-on-accent);
-  font-weight: 600;
-}
-.nsync .nsync-button--primary:hover:not(:disabled) { border-color: var(--notible-accent-hover); background: var(--notible-accent-hover); }
-.nsync .nsync-button--danger { border-color: var(--notible-border); color: var(--notible-danger); }
-.nsync .nsync-button--danger:hover:not(:disabled) { border-color: var(--notible-danger); background: var(--notible-danger-surface); }
-.nsync code {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 13px;
-  letter-spacing: .045em;
-  word-break: break-all;
-}
-.nsync-key {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 11px;
-  border: 1px solid var(--notible-border);
-  border-radius: 8px;
-}
-.nsync-key code { min-width: 0; flex: 1; color: var(--notible-text); }
-.nsync input:not([type="checkbox"]) {
-  min-width: 0;
-  min-height: 32px;
-  padding: 6px 9px;
-  border: 1px solid var(--notible-border);
-  border-radius: 7px;
-  background: var(--notible-surface);
-  color: var(--notible-text);
-  font: inherit;
-  font-size: 13px;
-}
-.nsync input[type="number"] { width: 70px; text-align: center; font-variant-numeric: tabular-nums; }
-/* The app's own switch (Core's .core-switch), not the OS checkbox. */
-.nsync-pairing-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 9px; }
-.nsync-schedule {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 9px;
-  color: var(--notible-muted);
-  font-size: 13px;
-}
-.nsync-schedule__label { min-width: 0; }
-.nsync-status { display: grid; gap: 4px; }
-.nsync .status { margin: 0; color: var(--notible-muted); font-size: 13px; line-height: 1.45; }
-.nsync .status[data-state="busy"],
-.nsync .status[data-state="ok"] { color: var(--notible-accent); }
-.nsync .status[data-state="error"],
-.nsync-error { color: var(--notible-danger); }
-.nsync-error { min-height: 1em; }
-.nsync-hint { color: var(--notible-faint) !important; font-size: 12px !important; }
-.nsync-devices { display: grid; gap: 6px; margin-top: 12px; }
-.nsync-device-name { max-width: 260px; }
-.nsync-peers { margin: 0; padding-left: 18px; font-size: 13px; }
-/* NO-383: own server. Rows read like Core's settings list: a quiet label,
-   the value in text colour, a hairline between. */
-.nsync-server { display: grid; gap: 10px; padding: 4px 0 13px; }
-.nsync-server > p { max-width: 66ch; margin: 0; color: var(--notible-muted); font-size: 13px; line-height: 1.55; }
-.nsync-server-rows { display: grid; }
-.nsync-server-row {
-  display: grid;
-  grid-template-columns: minmax(120px, 190px) minmax(0, 1fr);
-  gap: 12px;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--notible-border-subtle, var(--notible-border));
-  font-size: 13px;
-}
-.nsync-server-row__label { color: var(--notible-muted); }
-.nsync-server-row__value { min-width: 0; color: var(--notible-text); overflow-wrap: anywhere; }
-.nsync-server-rows[data-connection="unreachable"] .nsync-server-row:nth-child(3) .nsync-server-row__value,
-.nsync-server-rows[data-connection="revoked"] .nsync-server-row:nth-child(3) .nsync-server-row__value,
-.nsync-server-rows[data-connection="certificate-changed"] .nsync-server-row:nth-child(3) .nsync-server-row__value { color: var(--notible-danger); }
-.nsync-server-rows[data-connection="ok"] .nsync-server-row:nth-child(3) .nsync-server-row__value { color: var(--notible-success); }
-.nsync-server input:not([type="checkbox"]) { width: 100%; max-width: 460px; box-sizing: border-box; }
-.nsync-server label { margin-top: 2px; }
-.nsync-server-check { display: grid; gap: 8px; }
-.nsync-server .nsync-error { color: var(--notible-danger); }
-.nsync-server > .nsync-error:empty { display: none; }
-.nsync-server-check:empty { display: none; }
-.nsync-fingerprint { max-width: 460px; }
-.nsync-advanced > summary { color: var(--notible-muted); font-size: 13px; cursor: pointer; }
-.nsync-advanced[open] { display: grid; gap: 8px; }
-.nsync-invite { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
-.nsync-invite:empty { display: none; }
-.nsync-invite__text { display: grid; gap: 8px; flex: 1 1 260px; min-width: 0; }
-.nsync-invite__text p { margin: 0; color: var(--notible-muted); font-size: 13px; line-height: 1.5; }
-.nsync-qr { flex: none; width: 196px; height: 196px; border: 1px solid var(--notible-border); border-radius: 8px; image-rendering: pixelated; }
-@media (max-width: 520px) {
-  .nsync-pairing-entry { grid-template-columns: 1fr; }
-  .nsync-schedule { grid-template-columns: auto minmax(0, 1fr); }
-  .nsync-schedule__interval,
-  .nsync-schedule__suffix { grid-column: 2; }
-}
+@media (prefers-reduced-motion: reduce) { .spage-row > svg, .spage-bar > i { transition: none; } }
 `;
 
-/** A checkbox drawn as the app's switch. */
-const switchFor = (input) => {
-  input.setAttribute("role", "switch");
-  input.setAttribute("role", "switch");
-  return element("span", { className: "core-switch" }, [input, element("span", { ariaHidden: "true" })]);
-};
-
-function element(tag, properties = {}, children = []) {
-  const node = Object.assign(document.createElement(tag), properties);
-  for (const child of children) node.append(child);
-  return node;
-}
-
-function mountPanel(sync, container) {
-  const root = element("div", { className: "nsync" });
-  root.append(element("style", { textContent: styles }));
-  const shell = element("div", { className: "nsync-shell" });
-  const lead = element("p", { className: "nsync-lead" });
-  shell.append(lead);
-  const driveLead = t("Keeps this workspace in step across your devices through your own Google Drive. Nothing leaves this machine unencrypted.");
-
-  const status = element("div", { className: "status" });
-  status.setAttribute("role", "status");
-  status.setAttribute("aria-live", "polite");
-  const summaryText = element("span", {});
-  const summary = element("div", { className: "nsync-summary" }, [
-    element("span", { className: "nsync-summary__dot" }),
-    summaryText,
-  ]);
-  shell.append(summary);
-  // This device's name and every other device's last upload -- the answer
-  // to "did the other machine actually send it?", which the status line alone
-  // could not give. Lives outside render() like `status`, repainted with it.
-  const devices = element("div", { className: "nsync-devices" });
-  const nameInput = element("input", {
-    className: "nsync-device-name",
-    type: "text",
-    maxLength: 80,
-    placeholder: t("e.g. Work laptop"),
-    value: sync.deviceName(),
-  });
-  nameInput.onchange = () => { sync.context.storage.set("deviceName", nameInput.value.trim()); };
-  const peerList = element("ul", { className: "nsync-peers" });
-  devices.append(
-    element("label", { className: "nsync-hint", textContent: t("This device is called") }),
-    nameInput,
-    element("p", { className: "nsync-hint", textContent: t("Other devices — when each last sent its changes:") }),
-    peerList,
-  );
-  const paintPeers = () => {
-    const peers = Object.entries(sync.context.storage.get("peers") ?? {});
-    peerList.replaceChildren(...(peers.length
-      ? peers
-        .sort((a, b) => (b[1].writtenAt ?? 0) - (a[1].writtenAt ?? 0))
-        .map(([id, peer]) => element("li", {
-          textContent: `${peer.name || t("Unnamed device ({id})", { id: id.slice(0, 6) })}: ${peer.writtenAt ? new Date(peer.writtenAt).toLocaleString() : t("unknown (older plugin version)")}`,
-        }))
-      : [element("li", { className: "nsync-hint", textContent: t("None seen yet.") })]));
+  const ICONS = {
+    sync: "M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5",
+    server: "M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01",
+    drive: "M17.5 19H9a7 7 0 1 1 6.7-9h1.8a4.5 4.5 0 1 1 0 9",
+    folder: "M3 6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+    computer: "M3 4h18v12H3zM8 20h8M12 16v4",
+    laptop: "M5 5h14v10H5zM2 19h20",
+    plus: "M12 5v14M5 12h14",
+    check: "M5 12.5l4.5 4.5L19 7",
+    pause: "M9 6v12M15 6v12",
+    cross: "M7 7l10 10M17 7 7 17",
+    warn: "M12 4 2.5 20h19zM12 10v4M12 17h.01",
+    info: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 8h.01",
+    link: "M10 14a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 6 6l1-1",
+    key: "M21 2l-9.6 9.6M15.5 7.5l3 3L22 7l-3-3M11.4 11.6a5.5 5.5 0 1 1-7.8 7.8 5.5 5.5 0 0 1 7.8-7.8z",
+    next: "M9 6l6 6-6 6",
+    dot: "M12 11.5h.01",
   };
 
-  const paint = ({ state, text }) => {
-    paintPeers();
-    status.dataset.state = state;
-    const lastSync = sync.context.storage.get("lastSync");
-    status.textContent = state === "idle" && lastSync
-      ? t("Last synced {when}", { when: new Date(lastSync).toLocaleString() })
-      : text;
-    summary.dataset.state = state;
-    summaryText.textContent = ({ idle: t("Ready when setup is complete"), busy: text || t("Synchronising"), ok: t("Synced"), error: t("Needs attention") })[state] ?? t("Notible Sync");
+  // ------------------------------------------------------------------ helpers
+
+  /** Marks a text that reaches t() through a variable, for plugin-locale-check. */
+  const tr = (key) => key;
+  const NOTES = { one: tr("{count} note"), other: tr("{count} notes"), extra: { few: tr("{count} notes#few") } };
+  const TASKS = { one: tr("{count} task"), other: tr("{count} tasks"), extra: { few: tr("{count} tasks#few") } };
+  const IMAGES = { one: tr("{count} image"), other: tr("{count} images"), extra: { few: tr("{count} images#few") } };
+  const ITEMS = { one: tr("{count} other item"), other: tr("{count} other items"), extra: { few: tr("{count} other items#few") } };
+  const PENDING = { one: tr("{count} change is waiting to be sent."), other: tr("{count} changes are waiting to be sent."), extra: { few: tr("{count} changes are waiting to be sent.#few") } };
+  const WAITING = { one: tr("Synced, but {count} item is waiting"), other: tr("Synced, but {count} items are waiting"), extra: { few: tr("Synced, but {count} items are waiting#few") } };
+  const NEEDS = { one: tr("{count} item needs the {plugin} plugin"), other: tr("{count} items need the {plugin} plugin"), extra: { few: tr("{count} items need the {plugin} plugin#few") } };
+  const CONFLICTS = { one: tr("{count} note was changed in two places"), other: tr("{count} notes were changed in two places"), extra: { few: tr("{count} notes were changed in two places#few") } };
+
+  const compact = (value) => String(value ?? "").replace(/[-\s]/g, "");
+  const isLink = (value) => /^notible:\/\/pair\b/i.test(String(value ?? "").trim());
+  const isCode = (value) => /^[a-z0-9]{8}$/i.test(compact(value));
+  const isKey = (value) => /^[a-z0-9]{52}$/i.test(compact(value));
+  const isAddress = (value) => /^https:\/\/[^\s/]+/i.test(String(value ?? "").trim());
+  /** "k7qm4xrd" -> "K7QM-4XRD". Anything that isn't plain letters and digits stays as typed. */
+  const grouped = (value, size) => {
+    const raw = compact(value).toUpperCase();
+    return /^[A-Z0-9]*$/.test(raw) ? (raw.match(new RegExp(`.{1,${size}}`, "g")) ?? []).join("-") : value;
   };
-  const stopWatching = sync.onStatus(paint);
-  paint(sync.status);
 
-  // Steps are collapsed by default and only stay open if the user opens
-  // them. `render()` rebuilds every <details>, so the open set lives out
-  // here to survive a re-render.
-  const openSteps = new Set();
-  const stepDetails = (step, { primary } = {}) => {
-    const details = element("details", { className: "nsync-step", open: openSteps.has(step) });
-    details.dataset.step = step;
-    if (primary) details.dataset.primary = "true";
-    details.addEventListener("toggle", () => { details.open ? openSteps.add(step) : openSteps.delete(step); });
-    return details;
-  };
-
-  const render = () => {
-    body.replaceChildren();
-    lead.textContent = sync.target?.kind === "server"
-      ? t("Sync through your own Notible server. It stores only encrypted data; only paired devices hold the key.")
-      : sync.target ? t("Sync through a shared folder. Only paired devices hold the key.") : driveLead;
-    const signedIn = sync.remote.signedIn();
-    const paired = Boolean(sync.context.storage.get("key"));
-    const ready = signedIn && paired;
-    summary.dataset.setup = ready ? "ready" : "incomplete";
-    if (sync.status.state === "idle") {
-      summaryText.textContent = ready ? t("Ready to synchronise") : t("Complete setup to begin");
+  /** Patch `from` into `to` in place, so focus, caret and scroll survive a state change. */
+  function patch(from, to) {
+    if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName
+      || (from.nodeType === 1 && (from.id !== to.id || from.getAttribute("data-k") !== to.getAttribute("data-k")))) {
+      from.replaceWith(to);
+      return;
     }
-
-    // --- account
-    const account = element("details", { className: "nsync-step", "data-step": "1", open: !signedIn });
-    account.append(element("summary", { className: "nsync-step__header" }, [
-      element("div", { className: "nsync-step__heading" }, [
-        element("span", { className: "nsync-step__number", textContent: "01" }),
-        element("h4", { textContent: t("Google account") }),
-      ]),
-      element("span", { className: "nsync-step__badge", textContent: signedIn ? t("Connected") : t("Not connected") }),
-    ]));
-    if (signedIn) {
-      const out = element("button", { className: "nsync-button--danger", type: "button", textContent: t("Sign out and revoke access") });
-      out.onclick = async () => { await sync.remote.signOut(); await sync.forgetLineage(); render(); };
-      account.append(
-        element("p", {
-          textContent: t("Snapshots live in a visible “{folder}” folder on your Drive.", { folder: FOLDER_NAME }),
-          title: t("Pasted images go in its “media” subfolder, and only travel while Settings → Plugins → Access → “Let plugins read pasted images” is on. Notes sync either way."),
-        }),
-        element("div", { className: "nsync-actions" }, [out]),
-      );
-    } else {
-      const button = element("button", { className: "nsync-button--primary", type: "button", textContent: t("Sign in with Google") });
-      const hint = element("p", { className: "nsync-hint", textContent: t("Notible encrypts your notes before they leave this device.") });
-      button.onclick = async () => {
-        button.disabled = true;
-        const original = hint.textContent;
-        hint.textContent = t("Finish signing in in your browser, then come back here.");
-        try {
-          await sync.remote.signIn();
-          render();
-        } catch (error) {
-          hint.textContent = error?.message || String(error);
-        } finally {
-          button.disabled = false;
-          if (hint.textContent === t("Finish signing in in your browser, then come back here.")) hint.textContent = original;
-        }
-      };
-      account.append(element("div", { className: "nsync-actions" }, [button]), hint);
+    if (from.nodeType === 3) {
+      if (from.data !== to.data) from.data = to.data;
+      return;
     }
-    targetControls(sync, body, render);
-    if (!sync.target && !sync.serverSetup) body.append(account);
-
-    // --- pairing
-    const pairing = element("details", { className: "nsync-step", "data-step": "2", open: !paired });
-    pairing.append(element("summary", { className: "nsync-step__header" }, [
-      element("div", { className: "nsync-step__heading" }, [
-        element("span", { className: "nsync-step__number", textContent: "02" }),
-        element("h4", { textContent: t("Workspace key") }),
-      ]),
-      element("span", { className: "nsync-step__badge", textContent: paired ? t("Paired") : t("Needs setup") }),
-    ]));
-    if (paired) {
-      const pairingKey = sync.context.storage.get("key");
-      const copy = element("button", { className: "nsync-button", type: "button", textContent: t("Copy key") });
-      copy.onclick = async () => {
-        const original = copy.textContent;
-        try {
-          await navigator.clipboard.writeText(pairingKey);
-          copy.textContent = t("Copied");
-        } catch {
-          copy.textContent = t("Copy unavailable");
-        }
-        setTimeout(() => { copy.textContent = original; }, 1800);
-      };
-      pairing.append(
-        element("p", { textContent: t("Enter this key on your other device. Anyone without it cannot read your snapshots. Keep it somewhere safe: it cannot be recovered.") }),
-        element("div", { className: "nsync-key" }, [element("code", { textContent: pairingKey }), copy]),
-      );
-    } else {
-      const input = element("input", { id: "nsync-pairing-key", placeholder: t("Paste the key from your first device"), spellcheck: false, autocomplete: "off" });
-      const label = element("label", { className: "nsync-hint", htmlFor: "nsync-pairing-key", textContent: t("Create a key on your first device, then paste it here.") });
-      const create = element("button", { type: "button", textContent: t("Create a new key") });
-      const use = element("button", { className: "nsync-button--primary", type: "button", textContent: t("Use this key") });
-      const error = element("p", { className: "nsync-error" });
-      error.setAttribute("role", "alert");
-      create.onclick = () => { sync.createKey(); render(); };
-      use.onclick = () => {
-        try { sync.usePairingKey(input.value); render(); } catch (problem) { error.textContent = problem?.message || String(problem); }
-      };
-      pairing.append(
-        label,
-        element("div", { className: "nsync-actions" }, [create]),
-        element("div", { className: "nsync-pairing-entry" }, [input, use]),
-        error,
-      );
+    for (const { name } of [...from.attributes]) if (!to.hasAttribute(name)) from.removeAttribute(name);
+    for (const { name, value } of [...to.attributes]) if (from.getAttribute(name) !== value) from.setAttribute(name, value);
+    if (from.nodeName === "INPUT") {
+      if (from.value !== to.value) from.value = to.value;
+      if (from.checked !== to.checked) from.checked = to.checked;
+      return;
     }
-    if (!sync.serverSetup) body.append(pairing);
+    patchChildren(from, [...to.childNodes]);
+  }
+  /** Parts with a data-k keep their element when something appears or goes above them. */
+  function patchChildren(parent, next) {
+    const keyOf = (node) => (node.nodeType === 1 ? node.getAttribute("data-k") : null);
+    const wanted = new Set(next.map(keyOf).filter(Boolean));
+    const kept = new Map();
+    for (const node of [...parent.childNodes]) {
+      const key = keyOf(node);
+      if (key && wanted.has(key)) kept.set(key, node);
+      else if (key) node.remove();
+    }
+    let at = parent.firstChild;
+    for (const node of next) {
+      const old = kept.get(keyOf(node));
+      if (old) while (at && at !== old && !keyOf(at)) { const gone = at; at = at.nextSibling; gone.remove(); }
+      if (old ? old === at : at && !keyOf(node) && !keyOf(at)) {
+        const after = at.nextSibling;
+        patch(at, node);
+        at = after;
+      } else parent.insertBefore(old ?? node, at), old && patch(old, node);
+    }
+    while (at) { const gone = at; at = at.nextSibling; gone.remove(); }
+  }
 
-    // --- run
-    const runState = sync.status.state === "busy"
-      ? t("Working")
-      : sync.status.state === "error"
-        ? t("Needs attention")
-        : ready
-          ? sync.status.state === "ok" ? t("Up to date") : t("Ready")
-          : t("Locked");
-    const run = stepDetails("3", { primary: true });
-    run.append(element("summary", { className: "nsync-step__header" }, [
-      element("div", { className: "nsync-step__heading" }, [
-        element("span", { className: "nsync-step__number", textContent: "03" }),
-        element("h4", { textContent: t("Synchronise") }),
-      ]),
-      element("span", { className: "nsync-step__badge", textContent: runState }),
-    ]));
-    const now = element("button", { className: "nsync-button--primary", type: "button", textContent: t("Synchronise now"), disabled: !ready });
-    now.onclick = async () => {
-      now.disabled = true;
-      try { await sync.run(); } catch { /* status already shows it */ } finally { now.disabled = false; }
+  function mount(container, options) {
+    const { actions = {}, modal, now = Date.now } = options;
+    const doc = container.ownerDocument;
+    const t = (key, values) => (options.t ? options.t(key, values) : key.replace(/#\w+$/, "").replace(/\{(\w+)\}/g, (all, name) => values?.[name] ?? all));
+    const locale = () => (typeof options.locale === "function" ? options.locale() : options.locale) || "en";
+    // What the user has typed and chosen. The caller may keep this object and
+    // pass it again, so leaving Settings doesn't empty the form. It can hold a
+    // key: keep it in memory only.
+    const memory = options.memory ?? {};
+    let state = options.state;
+    let dialog = null;
+    let timer = null;
+    let alive = true;
+    let focusHeading = false;
+    const busy = new Set();
+    const said = {};
+
+    const root = doc.createElement("div");
+    const style = doc.createElement("style");
+    style.textContent = CSS;
+    const body = doc.createElement("div");
+    body.className = "spage";
+    root.append(style, body);
+
+    // ---------------------------------------------------------------- building
+    const h = (tag, props, ...children) => {
+      const svg = tag === "svg" || tag === "path";
+      const node = svg ? doc.createElementNS("http://www.w3.org/2000/svg", tag) : doc.createElement(tag);
+      for (const [name, value] of Object.entries(props ?? {})) {
+        if (value === false || value == null) continue;
+        if (name === "value" || name === "checked") node[name] = value;
+        else node.setAttribute(name, value === true ? "" : String(value));
+      }
+      for (const child of children.flat(Infinity)) if (child !== false && child != null && child !== "") node.append(child);
+      return node;
     };
-    run.append(
-      element("p", {
-        textContent: t("The first run merges matching items by ID and uploads this workspace. Conflicting edits can create a copy."),
-        title: t("Pasted images travel too, but only while Settings → Plugins → Access → “Let plugins read pasted images” is on. Notes sync either way."),
+    const icon = (name) => h("svg", { class: "spage-i", viewBox: "0 0 24 24", "aria-hidden": "true" }, h("path", { d: ICONS[name] }));
+    /** "**bold**" in a translated text becomes <b>; nothing else is markup. */
+    const rich = (text) => text.split("**").map((part, i) => (i % 2 ? h("b", null, part) : part));
+    const plural = (forms, count, values) => {
+      const category = new Intl.PluralRules(locale()).select(count);
+      const extra = forms.extra?.[category];
+      return t(extra && t(extra) !== extra ? extra : category === "one" ? forms.one : forms.other, { count, ...values });
+    };
+    const path = (...parts) => h("span", { class: "spage-path" }, parts.map((part, i) => [i ? icon("next") : null, h("span", null, part)]));
+    const addPath = () => path(t("Settings"), t("Sync"), t("Add a device"));
+    const keyPath = () => path(t("Settings"), t("Sync"), t("Encryption key"));
+
+    /** A button. `act` names a page command below, or an action of the caller. */
+    const button = (label, act, { arg, kind = "", id, wide, off, describedby } = {}) => {
+      const waiting = busy.has(act);
+      return h("button", {
+        type: "button", class: `nb-button${kind ? ` nb-button-${kind}` : ""}`, id, "data-act": act, "data-arg": arg,
+        disabled: Boolean(off), "aria-disabled": waiting ? "true" : null, "aria-busy": waiting ? "true" : null, "aria-describedby": describedby, "data-wide": wide,
+      }, label);
+    };
+    const linkButton = (label, act, { arg, name, expanded, id } = {}) => h("button", {
+      type: "button", class: "spage-link", id, "data-act": act, "data-arg": arg, "aria-expanded": expanded == null ? null : String(expanded),
+    }, name ? icon(name) : null, label);
+    const copyButton = (what, label, kind) => button(said.copied === what ? t("Copied") : said.copied === `!${what}` ? t("Couldn't copy, select it instead") : label, "copy", { arg: what, kind });
+    const list = (...items) => h("ul", { class: "spage-list" }, items.filter(Boolean).map(([tone, ...text]) => h("li", { "data-tone": tone }, icon({ ok: "check", warn: "warn", muted: "dot" }[tone]), h("span", null, text))));
+    const steps = (...items) => h("ol", { class: "spage-steps" }, items.map((item) => h("li", null, h("span", null, item))));
+
+    // ------------------------------------------------------------------- words
+    const simple = () => state.edition === "simple";
+    const placeOf = () => state.connection?.place ?? memory.place ?? null;
+    const placeName = (place) => ({ server: t("Own server"), drive: t("Google Drive"), folder: t("Shared folder") })[place] ?? t("Shared place");
+    /** Used inside a sentence: "nobody can open the data {where}". */
+    const where = (place = placeOf()) => ({ server: t("on the server"), drive: t("on Google Drive"), folder: t("in the shared folder") })[place] ?? t("in the shared place");
+    const deviceIcon = (kind) => (kind === "laptop" ? "laptop" : "computer");
+    const deviceName = () => state.device?.name || t("This device");
+    const clock = (ms) => new Intl.DateTimeFormat(locale(), { timeStyle: "short" }).format(ms);
+    const when = (ms) => {
+      const days = Math.round((new Date(now()).setHours(0, 0, 0, 0) - new Date(ms).setHours(0, 0, 0, 0)) / 86_400_000);
+      if (days === 0) return t("today at {time}", { time: clock(ms) });
+      if (days === 1) return t("yesterday at {time}", { time: clock(ms) });
+      return new Intl.DateTimeFormat(locale(), { dateStyle: "medium", timeStyle: "short" }).format(ms);
+    };
+    const ago = (ms) => {
+      const seconds = Math.round((now() - ms) / 1000);
+      if (seconds < 0) return "";
+      if (seconds < 60) return t("just now");
+      const [amount, unit] = seconds < 3600 ? [seconds / 60, "minute"] : seconds < 86_400 ? [seconds / 3600, "hour"] : [seconds / 86_400, "day"];
+      return new Intl.RelativeTimeFormat(locale(), { numeric: "always" }).format(-Math.floor(amount), unit);
+    };
+    /** `true`: something is waiting, but nobody counted it. */
+    const pendingText = () => (state.pending === true ? t("Some changes are waiting to be sent.") : plural(PENDING, state.pending));
+    const until = (ms) => Math.max(0, Math.ceil((ms - now()) / 1000));
+    const counted = (items) => [
+      plural(NOTES, items.notes ?? 0),
+      items.tasks ? plural(TASKS, items.tasks) : null,
+      items.images ? plural(IMAGES, items.images) : null,
+      items.other ? plural(ITEMS, items.other) : null,
+    ].filter(Boolean).join(", ");
+
+    /** Where another device went; "another" when it is the same kind of place. */
+    const newPlace = (place) => (place === state.connection?.place
+      ? { server: t("It uses another server now."), drive: t("It uses another Google account now."), folder: t("It uses another shared folder now.") }
+      : { server: t("It uses your own server now."), drive: t("It uses Google Drive now."), folder: t("It uses a shared folder now.") })[place] ?? null;
+
+    /** The first five names, as links where the note is here. */
+    function itemNames(items) {
+      const quoted = (item) => t("“{title}”", { title: item.name || t("Untitled note") });
+      const shown = items.slice(0, 5).map((item, i) => [i ? ", " : "", item.id ? linkButton(quoted(item), "openItem", { arg: item.id }) : quoted(item)]);
+      return [shown, items.length > 5 ? ` ${t("and {count} more", { count: items.length - 5 })}` : ""];
+    }
+    /** What was stamped with a wrong clock keeps its stamp, so setting the clock isn't always enough. */
+    function fixClock(items) {
+      const device = [...new Set(items.map((item) => item.device).filter(Boolean))].join(", ");
+      const until = Math.max(...items.map((item) => item.until ?? 0));
+      return [
+        device ? t("Compare the date and time here and on “{device}”. Correct the wrong one, then sync again.", { device }) : t("Set the right date and time on both computers, then sync again."),
+        until ? t("If both are right now, the changes arrive by themselves after {date}. For notes you need sooner: where they were written, copy them into new notes and delete the old ones, also from the Trash.", { date: when(until) }) : null,
+      ].filter(Boolean).join(" ");
+    }
+    /** Devices whose changes can't be read, with the reason for each. Sync Simple has no key to compare. */
+    function unreadDevices(devices) {
+      const reasonOf = (d) => (d.reason === "missing" ? "missing" : d.reason === "key" && !simple() ? "key" : "damaged");
+      const why = {
+        key: () => t("It uses another encryption key, or its file is damaged. Compare the key on both devices. If they differ, connect one of them again with the other one's key."),
+        damaged: () => t("Its file {where} is damaged. Open Notible on that device, change any note and sync: it then sends its notes again.", { where: where() }),
+        missing: () => t("Its file {where} is missing. Open Notible on that device, change any note and sync: it then sends its notes again.", { where: where() }),
+      };
+      const key = devices.some((d) => reasonOf(d) === "key");
+      const [only] = devices;
+      return {
+        title: devices.length > 1 ? t("We can't read the changes from some devices") : only.name ? t("We can't read the changes from “{device}”", { device: only.name }) : t("We can't read the changes from another device"),
+        text: devices.length > 1 ? null : why[reasonOf(only)](),
+        list: devices.length > 1 ? devices.map((d) => ["warn", h("b", null, d.name ? t("“{title}”", { title: d.name }) : t("Another device")), ". ", why[reasonOf(d)]()]) : null,
+        safe: t("Nothing was lost. Those notes are still on the device where they were written."),
+        buttons: [key ? [t("Connect again with the other key"), "connectAgain"] : null, [t("Try now"), "retry"],
+          actions.ignoreUnread && devices.some(d => d.reason !== "missing") ? [t("Don't show this for these files again"), "ignoreUnread"] : null].filter(Boolean),
+        key,
+      };
+    }
+
+    // ---------------------------------------------------------------- problems
+    // One shape for every problem: what happened, whether the notes are safe,
+    // what to do. An unknown code still gets that shape, with its `detail`.
+    const problems = {
+      offline: (p) => ({
+        tone: "warn",
+        title: placeOf() === "server" ? t("Can't reach your server") : placeOf() === "drive" ? t("Can't reach Google Drive") : t("Can't reach the shared place"),
+        text: !state.connection ? (placeOf() === "server" ? t("Check that this computer is online and the server is running, then try again.") : t("Check that this computer is online, then try again."))
+          : [p.since ? t("No answer since {time}.", { time: clock(p.since) }) : null, t("Check that this computer is online."), state.settings?.auto === false ? t("Automatic sync is off, so press Try now when it is.") : t("We keep trying by ourselves.")].filter(Boolean).join(" "),
+        extra: placeOf() === "server" ? t("Connecting from outside your home? Check that Tailscale or your VPN is on.") : null,
+        safe: state.connection ? t("Your changes stay on this device and are sent when the connection is back.") : t("Nothing has changed."),
+        buttons: [[t("Try now"), "retry"]],
       }),
-      element("div", { className: "nsync-actions" }, [now]),
-      element("div", { className: "nsync-status" }, [
-        status,
-        devices,
-        !ready ? element("p", { className: "nsync-hint", textContent: sync.target?.kind === "server" && paired ? t("Sync is paused: see Own server above.") : sync.target ? t("Pair this device to enable synchronisation.") : t("Connect Google Drive and pair this device to enable synchronisation.") }) : null,
-      ].filter(Boolean)),
-    );
-    body.append(run);
+      certificate: () => ({
+        title: t("Something else answered instead of your server"),
+        text: t("On a hotel, café or office network, open the network's login page in a browser first. Sync then continues by itself."),
+        extra: t("Did you renew the server's certificate? Choose “I renewed the certificate” and compare the fingerprint. If neither fits, someone may be listening in: don't connect."),
+        safe: t("Nothing was sent. Your notes and encryption key are on this device."),
+        buttons: [[t("Try now"), "retry"], [t("I renewed the certificate"), "connectAgain"]],
+      }),
+      removed: () => ({
+        title: t("This device was removed from the server"),
+        text: t("Someone removed it in the server panel, so nothing is sent or downloaded. To go on, connect it again with a new link or code."),
+        safe: t("Your notes and encryption key are on this device."),
+        buttons: [[t("Connect again"), "connectAgain"], [t("Try now"), "retry"]],
+      }),
+      // The server doesn't say why, so both usual reasons are named.
+      expired: () => ({
+        title: t("The server no longer accepts this device"),
+        text: t("This happens when a device hasn't synced for about six months, or when the server was put back from an older backup. Connect it again with a new link or code."),
+        safe: t("Your notes and encryption key are on this device."),
+        buttons: [[t("Connect again"), "connectAgain"], [t("Try now"), "retry"]],
+      }),
+      "sign-in-missing": () => ({
+        title: t("Windows no longer has this device's sign-in for the server"),
+        text: t("Nothing is sent or downloaded without it. Try again first: sometimes Windows only answers late. If this stays, connect this device again with a new link or code."),
+        safe: t("Your notes are on this device."),
+        buttons: [[t("Try again"), "retry"], [t("Connect again"), "connectAgain"]],
+      }),
+      "sign-in-locked": () => ({
+        title: t("Windows won't open this device's sign-in for the server"),
+        text: t("It is still there, but Windows refuses it right now. Try again. If that doesn't help, sign out of Windows and in again. You don't have to connect this device again."),
+        safe: t("Your notes are on this device."),
+        buttons: [[t("Try again"), "retry"]],
+      }),
+      "sign-in-full": () => ({
+        title: t("Windows can't save more sign-ins"),
+        text: t("Its store for passwords is full. Open Credential Manager in Windows, remove entries you no longer use, then try again. If you were connecting this device, make a new link or code first."),
+        safe: t("Your notes are on this device."),
+        buttons: [[t("Try again"), "retry"]],
+      }),
+      restored: () => ({
+        tone: "warn",
+        title: t("Sync is paused: Notible was restored or copied"),
+        text: t("A backup was restored here, or this Notible folder comes from another computer. Its notes could replace newer changes on your other devices, so nothing is sent. Connected as a new device, this one gets the newer changes. Deleted notes may return as copies."),
+        extra: simple() ? null : t("With your own server, you can remove the old device in the server panel later."),
+        safe: simple() ? t("Your notes are on this device.") : t("Your notes and encryption key are on this device."),
+        buttons: [[t("Connect as a new device"), "connectAsNew"]], key: true,
+      }),
+      copied: () => ({
+        tone: "warn",
+        title: t("This Notible folder was copied from another computer"),
+        text: t("Both computers look like the same device, so they can't see each other's changes. Connect this one as a new device and both will sync."),
+        safe: t("Nothing was sent. The notes are on this device."),
+        buttons: [[t("Connect as a new device"), "connectAsNew"]], key: true,
+      }),
+      unreadable: (p) => ({
+        title: t("We can't read the saved connection"),
+        text: t("This happens when another program is using the file for a moment, or after a Windows password reset. Try again first: that keeps the connection."),
+        extra: p.tried ? t("Tried at {time}: it still can't be read.", { time: clock(p.tried) }) : null,
+        safe: t("Your notes are on this device."),
+        buttons: [[t("Try again"), "retry"], [t("Start over…"), "openReset"]], key: true,
+      }),
+      "not-saved": () => ({
+        title: t("We couldn't save the connection"),
+        text: simple() ? t("Restart Notible and try again. Sync is off until then.") : t("Save your encryption key now, then restart Notible. Sync is off until then."),
+        safe: t("Your notes are on this device."),
+        buttons: [], key: "show",
+      }),
+      unfinished: (p) => ({
+        tone: "warn",
+        title: t("The first transfer isn't finished"),
+        text: t("It continues where it stopped. Add other devices when it is done."),
+        safe: t("Your notes are on this device."),
+        buttons: [[t("Continue"), "syncNow"]],
+      }),
+      "note-open": (p) => ({
+        tone: "warn",
+        title: t("“{title}” is open", { title: p.title || t("Untitled note") }),
+        text: t("The first transfer can't change a note while it is open. Open another note, come back here and continue."),
+        safe: t("Your notes are on this device."),
+        buttons: [[t("Continue"), "syncNow"]],
+      }),
+      "google-signed-out": (p) => ({
+        tone: p.own ? "warn" : "bad",
+        title: p.own ? t("You are signed out of Google") : t("Google signed this device out"),
+        text: p.own ? t("Nothing is sent or downloaded until you sign in again.") : t("Google no longer accepts the saved sign-in. Sign in again and sync continues."),
+        safe: simple() ? t("Your notes are on this device.") : t("Your notes and encryption key are on this device."),
+        buttons: [[t("Sign in with Google"), "signIn"]],
+      }),
+      // Declined, closed or too slow in the browser. Nothing is wrong with the connection.
+      "google-not-signed-in": () => ({
+        tone: "warn", title: t("You weren't signed in to Google"),
+        text: t("The sign-in was closed, declined or took more than three minutes. Try again when you're ready."),
+        safe: state.connection ? t("Your notes are on this device.") : t("Nothing has changed."),
+        buttons: [[t("Sign in with Google"), "signIn"]],
+      }),
+      // Sync Simple: the key file beside the notes is somebody else's or damaged.
+      "key-file": () => ({
+        tone: "warn", title: t("The key file {where} doesn't open your notes", { where: where() }),
+        text: t("Sync goes on with the key this computer has. Don't connect another computer yet: first check that all of them use the same place and have synced."),
+        safe: t("Your notes are on this device."), buttons: [[t("Try now"), "retry"]],
+      }),
+      "folder-busy": () => ({
+        tone: "warn", title: t("Another program is using a sync file"),
+        text: t("Try again shortly. You don't need to change any settings."),
+        safe: t("Your notes are on this device."), buttons: [[t("Try now"), "retry"]],
+      }),
+      "folder-missing": (p) => ({
+        tone: "warn",
+        title: t("We can't see the shared folder"),
+        text: t("{path} isn't available. Check that the NAS, network drive or USB disk is connected.", { path: p.path || t("The folder") }),
+        safe: t("Your changes stay on this device and are sent when the folder is back."),
+        buttons: [[t("Try now"), "retry"], [t("Choose another folder"), "chooseFolder"]],
+      }),
+      "folder-denied": (p) => ({
+        tone: "warn",
+        title: p.access === "read" ? t("We can't save in the shared folder") : t("The shared folder doesn't let this computer in"),
+        text: p.access === "read" ? t("This computer can only read {path}. Allow it to write there, in the settings of the NAS or of the computer that shares the folder.", { path: p.path || t("The folder") })
+          : t("{path} refused access. Often the NAS wants its password again. Open the folder in File Explorer, sign in there, then try again.", { path: p.path || t("The folder") }),
+        extra: p.access === "read" && state.connection ? t("Changes from your other devices still arrive.") : null,
+        safe: state.connection ? t("Your notes are on this device.") : t("Nothing has changed."),
+        buttons: state.connection ? [[t("Try now"), "retry"], [t("Choose another folder"), "chooseFolder"]] : [],
+      }),
+      unread: (p) => ({ tone: "warn", ...unreadDevices(p.devices?.length ? p.devices : [{}]) }),
+      // Only the kind of place comes from the other device, never an address to
+      // connect to: in a shared folder anyone could have written this notice.
+      moved: (p) => ({
+        tone: "warn",
+        title: p.device ? t("“{device}” now syncs somewhere else", { device: p.device }) : t("Your other device now syncs somewhere else"),
+        text: [newPlace(p.place), t("This device still uses the old place, so it no longer exchanges changes with devices that moved.")].filter(Boolean).join(" "),
+        extra: p.device ? t("Do you want to keep the old place? Change it back on “{device}” in Settings → Sync, then choose “Check again” here. Until then, changes don't travel between you.", { device: p.device }) : t("Do you want to keep the old place? Change it back on the other device in Settings → Sync, then choose “Check again” here. Until then, changes don't travel between you."),
+        safe: simple() ? t("Your notes are on this device.") : t("Your notes and encryption key are on this device."),
+        buttons: [[t("Connect to the new place"), "connectNewPlace"], [t("Check again"), "retry"], [t("Keep the old place"), "keepOldPlace"]],
+      }),
+      "folder-limit": (p) => ({
+        title: t("This folder has reached Notible's limit"),
+        text: p.limit === "files" ? t("Notible keeps up to 20,000 files in a shared folder, even when the drive has more room.")
+          : p.limit === "file" ? t("Your notes and tables, without images, are over 64 MB. Notible can't put more than that in a shared folder, even when the drive has more room.")
+            : t("Notible keeps up to 1 GB in a shared folder, even when the drive has more room."),
+        extra: simple() ? t("To go on, change the place to Google Drive on all your computers.") : t("To go on, change the place to your own server or Google Drive on all your devices."),
+        safe: t("Your changes stay on this device until then."),
+        buttons: state.canChangePlace === false ? [[t("Try now"), "retry"]] : [[t("Change place…"), "openMove"], [t("Try now"), "retry"]],
+      }),
+      "too-large": () => ({
+        tone: "warn",
+        title: t("Your notes are too large to send"),
+        text: t("Your notes and tables, without images, are over 64 MB. Your other devices can't read a file that large, so this device sends nothing."),
+        extra: t("Changes from your other devices still arrive. To send yours again, delete notes or tables you don't need, also from the Trash."),
+        safe: t("Your notes are on this device."),
+        buttons: [[t("Try now"), "retry"]],
+      }),
+      full: () => ({
+        title: placeOf() === "server" ? t("The server is out of space") : placeOf() === "drive" ? t("Google Drive is out of space") : t("The shared folder is out of space"),
+        text: placeOf() === "server" ? t("Free some space or raise the limit in the server panel, then try again.") : t("Free some space there, then try again."),
+        safe: t("Your changes stay on this device until then."),
+        buttons: [[t("Try now"), "retry"]],
+      }),
+      "too-many": (p) => ({
+        tone: "warn",
+        title: t("The server asked us to slow down"),
+        text: p.retryAt ? t("We try again at {time}.", { time: clock(p.retryAt) }) : t("Wait a few minutes and try again."),
+        safe: t("Your notes are on this device."),
+        buttons: [[t("Try now"), "retry"]],
+      }),
+      "app-old": (p) => ({
+        title: t("Notible is too old for this server"),
+        text: t("This is Notible {app} and the server is {server}. Update Notible, then come back.", { app: p.app || "?", server: p.server || "?" }),
+        safe: t("Your changes stay on this device until then."), buttons: [[t("Try now"), "retry"]],
+      }),
+      "server-old": (p) => ({
+        title: t("The server is too old for this Notible"),
+        text: t("This is Notible {app} and the server is {server}. Update the server, then try again.", { app: p.app || "?", server: p.server || "?" }),
+        safe: t("Your changes stay on this device until then."), buttons: [[t("Try now"), "retry"]],
+      }),
+      clock: (p) => ({
+        tone: "warn",
+        title: p.device ? t("This computer's clock, or the one on “{device}”, looks wrong", { device: p.device }) : t("The clock on one of your computers looks wrong"),
+        text: `${t("Notes with a wrong date can't be synced safely.")} ${fixClock([p])}`,
+        safe: t("Nothing was deleted. The notes are still where they were written."),
+        buttons: [[t("Sync now"), "syncNow"]],
+      }),
+      // ---- while connecting
+      "bad-code": () => ({
+        title: t("This code no longer works"),
+        text: t("A code or link works once, for 10 minutes. Make a new one on a connected device or in the server panel."),
+        safe: t("Nothing has changed."), buttons: [],
+      }),
+      "bad-link": () => ({
+        title: t("The link is damaged"), text: t("Copy the whole link again on the other device. It starts with notible://pair."),
+        safe: t("Nothing has changed."), buttons: [],
+      }),
+      "wrong-key": () => ({
+        title: t("The encryption key doesn't fit the data {where}", { where: where() }),
+        text: placeOf() === "server" ? t("Check the key for typos. The connection code has been used, so you also need a new one.") : t("Check the key for typos. Copy it from a device that already syncs."),
+        safe: t("Nothing has changed, here or {where}.", { where: where() }), buttons: [],
+      }),
+      "key-missing": () => (simple() ? {
+        tone: "warn", title: t("The encryption key hasn't arrived yet"),
+        text: t("There are already notes {where}, but not the key file that opens them. Wait until everything has been copied there, or sync on the other computer first.", { where: where() }),
+        safe: t("Nothing has changed."), buttons: [[t("Try now"), "retry"]],
+      } : {
+        title: t("The encryption key is missing"),
+        text: t("There are already notes {where}. Paste the full link, or type the encryption key from a connected device.", { where: where() }),
+        safe: t("Nothing has changed."), buttons: [],
+      }),
+      "other-key": () => ({
+        tone: "warn",
+        title: t("This device has a different encryption key"),
+        text: t("The old key opens the data in your old place. Save it first if you may need that data. Then this device uses the server's key and its notes are merged with the ones there."),
+        safe: t("Nothing has changed yet."),
+        buttons: [[t("Use the server's key and merge"), "connectWithServerKey"]], key: true,
+      }),
+      "not-empty": () => ({
+        tone: "warn",
+        title: t("There are already notes {where}", { where: where() }),
+        text: t("So this isn't the first device. Connect it as another device, and nothing gets replaced by mistake."),
+        safe: t("Nothing has changed."),
+        buttons: [[t("Connect as another device"), "pickRole", "other"]],
+      }),
+      empty: (p) => ({
+        tone: "warn",
+        title: placeOf() === "folder" ? t("There is no other Notible data in this folder") : placeOf() === "drive" ? t("There is no other Notible data on this Google account") : t("There is no other Notible data {where}", { where: where() }),
+        text: placeOf() === "folder" ? t("We looked in {path}. Your other device may use another folder, or it hasn't synced yet.", { path: p.path || online().folder?.path || t("The folder") })
+          : placeOf() === "drive" ? (p.account || online().google?.account ? t("You are signed in as {account}. Your other device may use another account, or it hasn't synced yet.", { account: p.account || online().google.account }) : t("Your other device may use another account, or it hasn't synced yet."))
+            : t("Your other device may use another server, or it hasn't synced yet."),
+        extra: t("On that device open Settings → Sync: it shows the place and the last sync. Then correct the place below, or press Next to look again."),
+        safe: t("Nothing has changed."),
+        buttons: connectReady() ? [[simple() ? t("This is my first computer") : t("Go on as the first device"), "goFirst", null, ""]] : [],
+      }),
+      "link-mismatch": () => ({
+        title: t("This isn't the server from your link"),
+        text: t("Its certificate doesn't match the link. Don't connect. Check the address, or make a new link on the other device."),
+        safe: t("Nothing was sent."), buttons: [],
+      }),
+      "no-server": () => ({
+        title: t("No Notible server at this address"),
+        text: t("Check the address and the port. The server panel shows the right one."),
+        extra: t("If the server is behind Cloudflare Access, add its service token below."),
+        safe: t("Nothing has changed."), buttons: [],
+      }),
+      "server-not-ready": () => ({
+        title: t("The server isn't set up yet"), text: t("Open the server panel, finish its first steps there, then try again."),
+        safe: t("Nothing has changed."), buttons: [],
+      }),
+      "image-access": () => ({
+        title: t("Sync isn't allowed to read your images"),
+        text: t("Allow it in Settings → Plugins → Access, then try again. Without it the images in your notes can't be moved."),
+        safe: t("Nothing has changed."), buttons: [[t("Open Plugins"), "openPlugins"]],
+      }),
+      // ---- before and after Disconnect or a change of place
+      "last-sync": (p) => {
+        const move = p.action === "move";
+        const out = p.action === "signOut";
+        const known = p.items?.length > 0;
+        const act = move ? "changePlace" : out ? "signOut" : "disconnect";
+        const during = !state.connection; // the form is filled in: keep it
+        const goOn = move ? t("Change the place anyway") : out ? t("Sign out anyway") : t("Disconnect anyway");
+        return {
+          tone: "warn",
+          title: p.sent ? t("The last sync didn't finish") : t("We couldn't send your last changes"),
+          text: move && p.sent ? t("These items are still waiting in the old place. They can come along when the device that has them moves too.") : move
+            ? known ? t("These changes stay on this device and go to the new place, but devices that still use the old one don't get them.") : t("Changes made here since the last sync stay on this device and go to the new place, but devices that still use the old one don't get them.")
+            : out ? t("What wasn't sent stays on this device until you sign in again. Your other devices don't get it before that.")
+            : known ? t("These changes stay only on this device. If you reinstall or lose it, they are gone.") : t("Changes made here since the last sync stay only on this device. If you reinstall or lose it, they are gone."),
+          extra: known ? itemNames(p.items) : null,
+          safe: t("Nothing has changed yet."),
+          buttons: [[t("Try again"), during ? "next" : act], during ? [goOn, "connectAnyway", null, "danger"] : [goOn, act, "anyway", "danger"], [t("Cancel"), "dismissProblem"]],
+          key: move || out ? false : state.key?.saved === true ? true : "show",
+        };
+      },
+      "still-listed": (p) => ({
+        tone: "warn",
+        title: t("Disconnected, but the server still lists this device"),
+        text: t("The server didn't confirm the removal. Open the server panel, choose Devices and remove “{device}”.", { device: p.device || deviceName() }),
+        safe: t("This device no longer sends or receives anything. Your notes are here."),
+        buttons: [[t("OK"), "dismissProblem"]],
+      }),
+      unknown: () => ({
+        title: t("Something went wrong"), text: t("Try again. If it keeps happening, report it from Settings → About and copy the line below."),
+        safe: t("Your notes are on this device."), buttons: [[t("Try again"), "retry"]],
+      }),
+    };
 
-    // --- automatic
-    const auto = stepDetails("4");
-    auto.append(element("summary", { className: "nsync-step__header" }, [
-      element("div", { className: "nsync-step__heading" }, [
-        element("span", { className: "nsync-step__number", textContent: "04" }),
-        element("h4", { textContent: t("Automatic synchronisation") }),
-      ]),
-      element("span", { className: "nsync-step__badge", textContent: t("Optional") }),
-    ]));
-    const toggle = element("input", { id: "nsync-auto-toggle", type: "checkbox", checked: sync.context.storage.get("auto") ?? true });
-    const every = element("input", {
-      className: "nsync-schedule__interval",
-      type: "number", min: "1", max: "1440", inputmode: "numeric",
-      value: String(sync.context.storage.get("intervalMinutes") ?? DEFAULT_INTERVAL_MINUTES),
+    /** The browser may have been closed; without this the button stays busy for three minutes. */
+    const stopSignIn = () => (busy.has("signIn") && actions.stopSignIn ? button(t("Stop waiting"), "stopSignIn") : null);
+    const keyValue = () => (simple() ? null : state.key?.value ?? null);
+    const keyBox = (id) => (memory.showKey === id ? h("div", { class: "spage-key", "data-secret": true }, keyValue()) : null);
+    const keyButtons = (id) => [button(memory.showKey === id ? t("Hide key") : t("Show key"), "toggleKey", { arg: id }), copyButton("key", t("Copy key"))];
+
+    function problemCard(p, inSetup) {
+      const known = Object.hasOwn(problems, p.code);
+      const view = (known ? problems[p.code] : problems.unknown)(p);
+      const tone = view.tone ?? "bad";
+      const key = view.key && keyValue();
+      if (key && view.key === "show" && memory.showKey === undefined) memory.showKey = "problem";
+      const buttons = view.buttons.filter(([, act]) => !(inSetup && (act === "retry" || act === "syncNow")));
+      return h("section", { class: "spage-note", "data-tone": tone, "data-k": `problem-${p.code}`, "data-problem": p.code },
+        h("div", { role: "alert" }, h("strong", null, icon("warn"), h("span", null, view.title))),
+        h("p", { class: "spage-safe" }, icon("check"), h("span", null, view.safe)),
+        view.text ? h("p", null, view.text) : null,
+        view.list ? list(...view.list) : null,
+        p.retryAt && until(p.retryAt) > 0 && p.code !== "too-many" ? h("p", null, t("Next try in {seconds} s.", { seconds: until(p.retryAt) })) : null,
+        state.pending && state.connection ? h("p", null, pendingText()) : null,
+        view.extra ? h("p", null, view.extra) : null,
+        busy.has("signIn") && buttons.some(([, act]) => act === "signIn") ? h("p", { role: "status" }, t("Finish signing in in your browser, then come back here.")) : null,
+        p.detail ? h("small", null, p.detail) : null,
+        key ? keyBox("problem") : null,
+        buttons.length || key ? h("div", { class: "spage-acts" },
+          buttons.map(([label, act, arg, kind], i) => button(label, act, { arg, kind: kind ?? (i ? "" : "primary") })),
+          buttons.some(([, act]) => act === "signIn") ? stopSignIn() : null,
+          key ? keyButtons("problem") : null) : null);
+    }
+
+    // -------------------------------------------------------------- connecting
+    const online = () => state.setup ?? {};
+    /** The steps of the chosen way in; one decision each. */
+    function route() {
+      if (simple()) return ["place", "connect", "notes"];
+      if (!memory.role) return ["start"];
+      const check = memory.place === "server" && online().server && !online().server.trusted && !online().server.matchesLink ? ["check"] : [];
+      return memory.role === "first" ? ["start", "place", "connect", ...check, "notes"] : ["start", "connect", ...check, "notes"];
+    }
+    function step() {
+      const all = route();
+      if (all.includes(memory.step)) return memory.step;
+      return (memory.step = memory.step === "check" && online().server ? "notes" : all[all.length > 1 && memory.role && !simple() ? 1 : 0]);
+    }
+    const go = (name) => {
+      memory.step = name;
+      focusHeading = true;
+      if (name === "notes") actions.count?.(); // the page may have been open for a while
+    };
+    const usesLink = () => memory.role === "other" && memory.place === "server" && memory.via !== "code";
+    const needsKey = () => !simple() && memory.role === "other" && !usesLink() && (!state.key?.value || memory.otherKey);
+    function connectReady() {
+      if (memory.place === "drive") return Boolean(online().google?.signedIn) && (!needsKey() || isKey(memory.key));
+      if (memory.place === "folder") return Boolean(online().folder?.path) && (!needsKey() || isKey(memory.key));
+      if (usesLink()) return isLink(memory.link);
+      return isAddress(memory.address) && isCode(memory.code) && (!needsKey() || isKey(memory.key));
+    }
+    /** What the caller gets when it checks a server or connects. */
+    const form = () => ({
+      place: memory.place, role: simple() ? null : memory.role,
+      link: usesLink() ? String(memory.link ?? "").trim() : null,
+      address: usesLink() ? null : String(memory.address ?? "").trim() || null,
+      code: usesLink() || memory.place !== "server" ? null : String(memory.code ?? "").trim() || null,
+      key: needsKey() ? String(memory.key ?? "").trim() : null,
+      access: memory.accessId || memory.accessSecret ? { id: String(memory.accessId ?? "").trim(), secret: memory.accessSecret ?? "" } : null,
+      deviceName: String(memory.name ?? state.device?.name ?? "").trim(),
     });
-    every.disabled = !toggle.checked;
-    const persist = () => {
-      sync.context.storage.set("auto", toggle.checked);
-      sync.context.storage.set("intervalMinutes", Math.min(1440, Math.max(1, Number(every.value) || DEFAULT_INTERVAL_MINUTES)));
-      every.disabled = !toggle.checked;
-      sync.onScheduleChanged?.();
-    };
-    toggle.onchange = persist;
-    every.onchange = persist;
-    auto.append(
-      element("div", { className: "nsync-schedule" }, [
-        switchFor(toggle),
-        element("label", { className: "nsync-schedule__label", htmlFor: "nsync-auto-toggle", textContent: t("Synchronise automatically, and at least every") }),
-        every,
-        element("span", { className: "nsync-schedule__suffix", textContent: t("minutes") }),
-      ]),
-      element("p", { className: "nsync-hint", textContent: sync.target ? t("Also runs when Notible starts and a minute after you change something.") : t("On by default: also runs when Notible starts and about a minute after you change something. Each run contacts Google.") }),
-    );
-    body.append(auto);
 
-    // --- merge notices (SYNC-NOTICE, Hive #11)
-    const noticeStep = stepDetails("5");
-    const noticeBadge = element("span", { className: "nsync-step__badge" });
-    // SYNC-NOTICE fix (Hive #16, F7): this setting is translated with the notices.
-    const tr = (key) => sync.context.i18n.t(key);
-    const notices = element("input", { id: "nsync-notices-toggle", type: "checkbox", checked: sync.context.storage.get("mergeNotices") ?? true });
-    notices.onchange = () => {
-      sync.context.storage.set("mergeNotices", notices.checked);
-      noticeBadge.textContent = (notices.checked ? tr("On") : tr("Off"));
+    const field = (name, label, { placeholder = "", help, mono, secret, count, wrong } = {}) => {
+      const hidden = secret && memory.reveal !== name;
+      return h("div", { class: "spage-field", "data-k": `field-${name}` },
+        h("label", { for: `spage-${name}` }, label, count ? h("span", null, count) : null),
+        h("div", null,
+          h("input", {
+            class: "spage-input", id: `spage-${name}`, name, type: hidden ? "password" : "text", value: memory[name] ?? "", placeholder,
+            autocomplete: "off", autocapitalize: "off", spellcheck: "false", "data-mono": mono, "data-field": name,
+            "aria-invalid": wrong ? "true" : null, "aria-describedby": [wrong ? `spage-${name}-wrong` : "", help ? `spage-${name}-help` : ""].filter(Boolean).join(" ") || null,
+          }),
+          secret && memory[name] ? button(hidden ? t("Show") : t("Hide"), "reveal", { arg: name }) : null),
+        wrong ? h("small", { class: "spage-bad", id: `spage-${name}-wrong`, role: "alert" }, wrong) : null,
+        help ? h("small", { id: `spage-${name}-help` }, help) : null);
     };
-    noticeBadge.textContent = (notices.checked ? tr("On") : tr("Off"));
-    noticeStep.append(element("summary", { className: "nsync-step__header" }, [
-      element("div", { className: "nsync-step__heading" }, [
-        element("span", { className: "nsync-step__number", textContent: "05" }),
-        element("h4", { textContent: tr("Merge notices") }),
-      ]),
-      noticeBadge,
-    ]),
-      element("div", { className: "nsync-schedule" }, [
-        switchFor(notices),
-        element("label", { htmlFor: "nsync-notices-toggle", textContent: tr("Show sync merge notices") }),
-      ]),
-      element("p", { className: "nsync-hint", textContent: tr("A short notice after a sync that kept another device's version over yours, brought back a note you deleted, or saved a conflict copy.") }),
-    );
-    body.append(noticeStep);
-  };
+    const keyField = () => field("key", t("Encryption key"), {
+      placeholder: "XXXXX-XXXXX-…", mono: true, secret: true, count: `${compact(memory.key).length} / 52`,
+      wrong: isLink(memory.key) ? t("This is a link. Choose “I have a link” instead.") : compact(memory.key).length > 52 ? t("The key has 52 characters. Check that you pasted only the key.") : null,
+      help: [t("The long one, 52 characters. On a connected device open"), " ", keyPath(), memory.place === "server" ? [". ", t("The server panel can't show it, because the server doesn't know it.")] : null],
+    });
 
-  const body = element("div", { className: "nsync-body" });
-  shell.append(body);
-  root.append(shell);
-  render();
-  container.append(root);
-  return { dispose: () => { stopWatching(); root.remove(); } };
+    function option(name, value, iconName, title, text, checked) {
+      return h("label", { class: "spage-opt nb-radio", "data-k": `opt-${value}` },
+        h("input", { type: "radio", class: "nb-radio-box", name: `spage-${name}`, id: `spage-${name}-${value}`, value, checked, "data-pick": name }),
+        icon(iconName), h("span", null, h("b", null, title), h("small", null, text)));
+    }
+    const placeText = (place) => simple()
+      ? { drive: t("A folder on your Google account that all your computers can open."), folder: t("A folder all your computers can see, for example on a NAS or network drive.") }[place]
+      : { server: t("A Notible server you run yourself. It stores your notes but can't read them."), drive: t("Your own Google account. The notes are encrypted before they get there."), folder: t("A folder all your computers can see, for example on a NAS or network drive. The notes are encrypted.") }[place];
+    const places = () => state.places ?? ["server", "drive", "folder"];
+
+    /** Where the other device syncs, on one line, so Drive and folder users see their way at once. */
+    const placeSwitch = () => places().length < 2 ? null : h("div", { class: "spage-part" },
+      h("p", { id: "spage-where" }, t("Where does your other device sync?")),
+      h("div", { class: "nb-segmented", role: "group", "aria-labelledby": "spage-where" },
+        places().map((place) => h("button", { type: "button", id: `spage-way-${place}`, "aria-pressed": String(memory.place === place), "data-act": "pickWay", "data-arg": place }, placeName(place)))),
+      h("small", null, t("Not sure? On that device open Settings → Sync: the second box shows it.")));
+
+    /** Every way to a server that isn't on this network. None needs more than the address, except Cloudflare Access. */
+    function outside() {
+      const open = Boolean(memory.outsideOpen);
+      return h("div", { class: "spage-part", "data-k": "outside" },
+        linkButton(t("Connecting from outside your home?"), "toggleOutside", { name: "next", expanded: open }),
+        open ? list(
+          ["muted", rich(t("**Tailscale, WireGuard or ZeroTier:** turn it on on this device and type the address the server has there."))],
+          ["muted", rich(t("**Your own domain** (Caddy, Traefik, nginx, Nginx Proxy Manager, Cloudflare Tunnel): its address is enough."))],
+          ["muted", rich(t("**Cloudflare Access in front of the server:** it also needs a service token, below."))]) : null,
+        open ? accessFields() : null);
+    }
+    function accessFields() {
+      const open = Boolean(memory.accessOpen);
+      return h("div", { class: "spage-part", "data-k": "access" },
+        linkButton(usesLink() ? t("The server is behind Cloudflare Access") : t("Add a service token"), "toggleAccess", { name: "next", expanded: open }),
+        open ? h("div", { class: "spage-two" },
+          field("accessId", t("Client ID")), field("accessSecret", t("Client secret"), { secret: true })) : null,
+        open ? h("small", null, t("A service token for this device. Windows keeps it protected together with the connection.")) : null);
+    }
+    function addressField() {
+      const found = online().found;
+      return h("div", { class: "spage-part", "data-k": "address" },
+        field("address", t("Server address"), {
+          placeholder: "https://notible.local:7443",
+          wrong: memory.address && memory.touched?.address && !isAddress(memory.address) ? t("The address starts with https://") : null,
+        }),
+        h("div", { class: "spage-acts", role: "status" },
+          linkButton(busy.has("findServers") ? t("Looking…") : t("Find the server on this network"), "findServers", { name: "server" }),
+          (found ?? []).map((server) => button(`${server.name} · ${server.origin.replace(/^https:\/\//, "")}`, "useServer", { arg: server.origin })),
+          found && !found.length ? h("small", null, t("No server answered. Type its address instead. In Docker this search needs host networking.")) : null));
+    }
+    const codeField = () => field("code", t("Connection code"), {
+      placeholder: "XXXX-XXXX", mono: true,
+      wrong: isLink(memory.code) ? t("This is a link. Choose “I have a link” instead.") : null,
+      help: memory.role === "first"
+        ? [t("8 characters. In the server panel open"), " ", path(t("Devices"), t("Add a device")), ". ", t("It works once, for 10 minutes.")]
+        : [t("8 characters, from the server panel or from a connected device."), " ", t("It works once, for 10 minutes.")],
+    });
+
+    function connectStep() {
+      const { place } = memory;
+      const google = online().google ?? {};
+      const folder = online().folder ?? {};
+      const parts = [];
+      if (place === "drive") {
+        parts.push(google.signedIn
+          ? [list(["ok", google.account ? t("Signed in: {account}", { account: google.account }) : t("Signed in to Google.")]), linkButton(t("Use another account"), "signOut", { name: "drive" })]
+          : h("div", { class: "spage-acts" }, button(t("Sign in with Google"), "signIn", { kind: "primary" }), stopSignIn()),
+        h("p", { role: "status" }, busy.has("signIn")
+          ? t("Finish signing in in your browser, then come back here.")
+          : t("Your browser opens for this. The notes go to a visible “Notible Sync” folder on your Drive.")));
+        parts.push(h("small", null, t("Images in notes travel only while Sync may read them: Settings → Plugins → Access.")));
+      } else if (place === "folder") {
+        parts.push(folder.path
+          ? h("div", { class: "spage-acts" }, h("span", { class: "spage-key" }, folder.path), button(t("Choose another folder"), "chooseFolder"))
+          : h("div", { class: "spage-acts" }, button(t("Choose the folder"), "chooseFolder", { kind: "primary" })),
+        h("small", null, memory.role === "other" ? t("Choose the same folder as on the other device.") : t("Every computer you want to sync must be able to open it.")));
+      } else if (usesLink()) {
+        parts.push(steps(
+          [t("On the device that already syncs, open"), " ", addPath()],
+          t("Copy the link and move it safely, for example with a password manager or a USB stick."),
+          t("Paste it here.")),
+        field("link", t("Connection link"), {
+          placeholder: "notible://pair…", secret: true,
+          wrong: memory.link && !isLink(memory.link) ? (isCode(memory.link) ? t("This is a code, not a link. Choose “I have a code and key” below.") : t("The link starts with notible://pair. Copy all of it.")) : null,
+          help: t("The link contains your encryption key, so don't share it with anyone else. It works once, for 10 minutes."),
+        }),
+        h("p", null, t("No link?"), " ", linkButton(t("I have a code and key"), "pickVia", { arg: "code" })));
+      } else {
+        parts.push(memory.role === "other" ? linkButton(t("I have a link"), "pickVia", { arg: "link", name: "link" }) : null, addressField(), outside(), codeField(),
+          memory.role === "first" ? h("small", null, t("Do you have a NAS? With a server you don't choose its folder here. Set the NAS up on the server, for its files and backups.")) : null);
+      }
+      if (!usesLink() && !simple() && memory.role === "other") {
+        parts.push(!needsKey()
+          ? h("p", null, t("This device already has an encryption key and will use it."), " ", linkButton(t("Use another key"), "otherKey"))
+          : keyField());
+      }
+      if (usesLink() && (memory.accessOpen || online().problem?.code === "no-server")) parts.push(accessFields());
+      return parts;
+    }
+
+    function checkStep() {
+      const server = online().server ?? {};
+      return [
+        h("p", null, t("You are connecting to:"), " ", h("b", null, [server.name || t("Notible server"), server.version].filter(Boolean).join(" ")), ", ", server.origin),
+        h("p", null, t("Compare this certificate fingerprint with the one in the server panel, under Devices → Add a device:")),
+        h("div", { class: "spage-key" }, server.fingerprint),
+        h("label", { class: "spage-opt" },
+          h("input", { type: "checkbox", class: "nb-check", id: "spage-same", checked: Boolean(memory.same), "data-pick": "same" }),
+          h("span", null, h("b", null, t("The fingerprints are the same")), h("small", null, t("If they differ, don't connect: it may be another server. Notible remembers the fingerprint and stops syncing if it changes.")))),
+      ];
+    }
+
+    function notesStep() {
+      const { place, role } = memory;
+      const local = state.local ? t("**On this device:** {items}.", { items: counted(state.local) }) : t("Counting the notes on this device…");
+      const backup = h("section", { class: "spage-note", "data-tone": "info", "data-k": "backup" },
+        h("strong", null, icon("info"), h("span", null, t("Back up first"))),
+        h("p", null, rich(t("It lets you go back to how your notes are now. Open **Settings → Backups and recovery** and create a backup.")), state.lastBackup ? [" ", t("Last backup: {when}.", { when: when(state.lastBackup) })] : null),
+        actions.openBackups ? h("div", { class: "spage-acts" }, button(t("Open Backups"), "openBackups")) : null);
+      const trust = online().server?.trusted ? ["ok", t("The server's certificate is checked by a trusted authority.")] : online().server?.matchesLink ? ["ok", t("The server's certificate matches your link.")] : null;
+      const moving = online().movingFrom ? ["warn", rich(t("**You are changing the place.** Sync all your devices first and stop editing. This device syncs once more before the change. The old data stays where it is, but gets no more changes."))] : null;
+      const both = ["ok", rich(t("**Different notes** all stay, from both sides, even with the same title."))];
+      const same = ["ok", rich(t("**The same note changed in two places:** the newer one wins. The older may stay beside it as a conflict copy."))];
+      let points;
+      if (simple()) {
+        points = [["ok", rich(local)], moving, both, same,
+          ["warn", place === "folder"
+            ? rich(t("**Anyone with access to this folder can read and change your notes.** The encryption key is stored next to them."))
+            : rich(t("**Anyone who can open this Google account can read, change and permanently delete your notes**, on every device. The encryption key is on the same Drive, and Google could use it too."))],
+          ["muted", t("To keep the key only on your own devices, use the Notible Sync plugin instead.")]];
+      } else if (role === "first") {
+        points = [["ok", rich(local)], trust, ["ok", t("We encrypt them here and send them. They also stay on this device.")],
+          state.key?.value ? ["ok", t("This device keeps the encryption key it already has. Your other devices need the same one.")] : ["ok", t("We create an encryption key. You save it right after this.")],
+          ["warn", t("The version history of your notes stays only on this device.")], moving];
+      } else {
+        points = [["ok", rich(local)], trust, both, same,
+          ["warn", rich(t("**Deleted items** may come back as copies the first time, if they had unsynced changes. What is in the Trash stays there. A device with an older version of Sync does this for notes only, so update Sync there first."))],
+          ["warn", rich(t("**After that, deleting applies everywhere:** what you delete here also goes from your other devices."))], moving];
+      }
+      return [
+        role === "first" && !simple() ? null : backup,
+        list(...points),
+        simple() && online().problem?.code !== "empty" ? h("div", { class: "spage-part", "data-k": "first-computer" },
+          h("p", null, t("Is this the first computer you sync? Then there is nothing to merge with yet.")),
+          h("div", { class: "spage-acts" }, button(t("This is my first computer"), "goFirst", { off: busy.has("connect") || online().busy }))) : null,
+        // NO-432: the choice of the leading version goes here, between what
+        // happens and the button. Not built; an empty slot takes no space.
+        role === "other" ? h("div", { "data-slot": "leading-version", hidden: true }) : null,
+        h("div", { class: "spage-field" }, h("label", { for: "spage-name" }, t("This device's name")),
+          h("div", null, h("input", { class: "spage-input", id: "spage-name", type: "text", maxlength: 80, value: memory.name ?? state.device?.name ?? "", placeholder: t("For example: Work laptop"), "data-field": "name", autocomplete: "off" })),
+          h("small", null, t("Your other devices show it under this name."))),
+      ];
+    }
+
+    function setupView() {
+      const at = step();
+      const asked = online();
+      const connecting = busy.has("connect") || asked.busy;
+      const parts = [];
+      if (asked.problem) parts.push(problemCard(asked.problem, true));
+      if (at === "start") {
+        parts.push(h("section", { class: "spage-part", "data-k": "start" },
+          h("h3", { tabindex: "-1" }, asked.movingFrom ? t("Do your other devices already use the new place?") : t("Do you already sync Notible on another device?")),
+          h("div", { class: "spage-two" },
+            h("button", { type: "button", class: "spage-tile", "data-act": "pickRole", "data-arg": "other" }, icon("link"), h("b", null, t("Yes, connect this device")), h("small", null, places().includes("server") ? t("With a link, a code, Google Drive or a shared folder") : t("Through Google Drive or a shared folder"))),
+            h("button", { type: "button", class: "spage-tile", "data-act": "pickRole", "data-arg": "first" }, icon(deviceIcon(state.device?.kind)), h("b", null, t("No, this is the first")), h("small", null, asked.movingFrom && keyValue() ? t("You choose a place, and your encryption key stays the same") : t("You choose a place and create an encryption key")))),
+          h("p", null, asked.movingFrom === "server" ? t("Same server, new address? Choose Yes. Your encryption key stays the same.") : t("The same notes on all your devices, encrypted before they leave this one.")),
+          asked.canCancel ? h("div", { class: "spage-acts" }, button(t("Cancel"), "cancelSetup")) : null));
+        return parts;
+      }
+      const titles = {
+        place: simple() ? t("Where should your computers meet?") : t("Where should your notes be shared?"),
+        connect: memory.place === "drive" ? t("Connect your Google account") : memory.place === "folder" ? t("Choose the shared folder") : memory.role === "first" ? t("Connect to your server") : t("Connect this device"),
+        check: t("Is this really your server?"),
+        notes: memory.role === "first" && !simple() ? t("What we will send") : t("What happens to your notes"),
+      };
+      const known = at !== "place" && memory.place && !(usesLink() && !isLink(memory.link));
+      parts.push(h("div", { class: "spage-map", "data-small": true, "data-k": "map-setup" },
+        h("div", { class: "spage-tile" }, icon(deviceIcon(state.device?.kind)), h("b", null, deviceName()), state.device?.name ? h("small", null, t("this device")) : null),
+        h("div", { class: "spage-wire", "data-tone": connecting ? "busy" : "off" }, icon(connecting ? "sync" : "dot")),
+        h("div", { class: "spage-tile", "data-empty": !known }, icon(known ? memory.place : "server"), h("b", null, known ? placeName(memory.place) : t("Shared place")), h("small", null, connecting ? t("connecting…") : t("not connected yet")))));
+      const content = at === "place" ? [
+        h("div", { class: "spage-part", role: "radiogroup", "aria-label": titles.place }, places().map((place) => option("place", place, place, placeName(place), placeText(place), memory.place === place))),
+        h("p", null, simple() ? t("Each computer uses one place at a time. On your other computers choose the same one, there is nothing else to connect.") : t("Each device uses one place at a time, and all your devices need the same one.")),
+      ] : at === "connect" ? [memory.role === "other" ? placeSwitch() : null, connectStep()] : at === "check" ? checkStep() : notesStep();
+      const checking = busy.has("checkServer");
+      const ready = at === "place" ? Boolean(memory.place) : at === "connect" ? connectReady() : at === "check" ? Boolean(memory.same) : true;
+      const label = at === "notes" ? (memory.role === "first" && !simple() ? t("Connect and send") : t("Connect and merge")) : t("Next");
+      const says = connecting ? (typeof asked.busy === "string" ? asked.busy : t("Connecting…")) : checking ? t("Checking the server…") : at === "notes" ? t("Nothing has changed yet.") : "";
+      parts.push(h("form", { class: "spage-part", "data-k": `step-${at}`, novalidate: true },
+        h("h3", { tabindex: "-1" }, titles[at]), content,
+        h("div", { class: "spage-acts spage-foot" },
+          route().indexOf(at) > 0 ? button(t("Back"), "back", { off: connecting }) : null,
+          asked.canCancel ? button(t("Cancel"), "cancelSetup", { off: connecting }) : null,
+          h("small", { class: "spage-gap", role: "status" }, says),
+          h("button", { type: "submit", class: "nb-button nb-button-primary", disabled: !ready, "aria-disabled": connecting || checking ? "true" : null }, label))));
+      return parts;
+    }
+
+    // --------------------------------------------------------------- connected
+    const waitingItems = () => state.waiting ?? [];
+    /** The answer to "does it work, and when did it last sync", in words. */
+    function status() {
+      const { problem, transfer } = state;
+      const last = state.lastSync ? t("Last sync: {when}, {ago}.", { when: when(state.lastSync), ago: ago(state.lastSync) }) : t("This device hasn't synced yet.");
+      if (state.blocked) return { tone: "bad", icon: "pause", title: t("Sync is paused"), text: last };
+      if (transfer && !problem) return { tone: "busy", icon: "sync", title: state.connection.role === "first" ? t("Sending your notes") : t("Merging your notes"), text: t("Keep Notible open. If you close it, this continues when you open it again.") };
+      if (problem) {
+        if (problem.code === "moved") return { tone: "warn", icon: "warn", title: t("Your devices use different places"), text: last };
+        if (["unread", "last-sync", "unfinished", "note-open", "too-large"].includes(problem.code) || (problem.code === "folder-denied" && problem.access === "read")) return { tone: "warn", icon: "warn", title: t("Not everything is synced"), text: last };
+        const soft = ["offline", "too-many", "clock", "folder-busy", "google-not-signed-in", "key-file"].includes(problem.code);
+        return { tone: soft ? "warn" : "bad", icon: soft ? "pause" : "cross", title: problem.code === "offline" || problem.code === "too-many" ? t("Waiting for the connection") : soft ? t("Not everything is synced") : t("Sync has stopped"), text: last };
+      }
+      if (state.syncing) return { tone: "busy", icon: "sync", title: t("Syncing…"), text: last };
+      if (!state.lastSync) return { tone: "off", icon: "dot", title: t("Ready to sync"), text: last };
+      if (waitingItems().length) return { tone: "warn", icon: "warn", title: plural(WAITING, waitingItems().length), text: last };
+      const pending = state.pending ? pendingText() : null;
+      return { tone: "ok", icon: "check", title: pending ? t("Sync works") : t("Everything is synced"), text: [last, pending, state.settings?.auto === false ? t("Automatic sync is off.") : null].filter(Boolean).join(" ") };
+    }
+
+    function waitingCard() {
+      const items = waitingItems();
+      if (!items.length) return null;
+      const groups = new Map();
+      for (const item of items) {
+        const id = item.reason === "plugin" ? `plugin:${item.plugin ?? ""}` : item.reason;
+        groups.set(id, [...(groups.get(id) ?? []), item]);
+      }
+      const reasons = {
+        conflict: (g) => [h("b", null, plural(CONFLICTS, g.length)), t("The newer version was kept and the other one is beside it as a conflict copy.")],
+        open: () => [h("b", null, t("Open in the editor")), t("Close the note or open another one, and it syncs.")],
+        "image-missing": () => [h("b", null, t("The image file is missing")), t("It is no longer on this device, so it can't be sent. Add the image to the note again, or delete it there.")],
+        "image-type": () => [h("b", null, t("This kind of image can't be synced")), t("It stays on this device. Save it as PNG or JPG and add it to the note again.")],
+        "image-refused": () => [h("b", null, t("The image couldn't be sent")), t("All other images were sent. We try this one again on every sync.")],
+        "image-access": () => [h("b", null, t("Sync isn't allowed to read your images")), t("Allow it in Settings → Plugins → Access.")],
+        clock: (g) => [h("b", null, t("Written with a wrong clock")), fixClock(g)],
+        space: () => [h("b", null, t("No room for this plugin's data here")), t("Free space in that plugin's data, and the rest arrives.")],
+        refused: (g) => [h("b", null, t("These changes couldn't be saved here")), [t("They are still on the device they come from, and we try again on every sync."), " ", g[0].detail ?? ""]],
+        images: (g) => [h("b", null, t("Images couldn't be checked")), [t("Your notes synced without them. We try again on every sync."), " ", g[0].detail ?? ""]],
+        copy: () => [h("b", null, t("A conflict copy couldn't be checked")), t("The original note is still on this device. We try again on every sync.")],
+        changing: () => [h("b", null, t("Other devices were syncing at the same moment")), t("A deletion from there waits, so that no edit is lost. The next sync settles it.")],
+        rejected: () => [h("b", null, t("Not accepted")), t("This item is damaged or newer than this Notible. It stays on the device it came from.")],
+      };
+      const rows = [...groups].map(([id, group]) => {
+        const plugin = group[0].plugin || t("missing");
+        const [title, text] = id.startsWith("plugin:")
+          ? [h("b", null, plural(NEEDS, group.length, { plugin })), t("Turn that plugin on or install it here, and they arrive.")]
+          : (Object.hasOwn(reasons, id) ? reasons[id] : reasons.rejected)(group);
+        const act = id.startsWith("plugin:") || id === "image-access" ? button(t("Open Plugins"), "openPlugins", { arg: group[0].pluginId }) : id === "conflict" && actions.reviewConflicts ? button(t("Review"), "reviewConflicts") : null;
+        return h("div", { class: "spage-row", "data-k": `wait-${id}`, "data-reason": id }, h("div", null, title, group.some((item) => item.name) ? h("small", null, itemNames(group.filter((item) => item.name || !["refused", "images", "copy"].includes(item.reason)))) : null, h("small", null, text)), act);
+      });
+      return h("section", { class: "spage-note", "data-tone": "warn", "data-k": "waiting" },
+        h("strong", null, icon("warn"), h("span", null, t("What is waiting, and why"))),
+        h("p", { class: "spage-safe" }, icon("check"), h("span", null, state.problem ? t("Nothing was lost. These items are still where they were written.") : t("Nothing was lost. Everything else is synced."))),
+        h("div", { class: "spage-rows" }, rows));
+    }
+
+    /** The key comes first and in full, before anything can remove the last copy (NO-463). */
+    function saveKeyCard() {
+      if (!keyValue() || state.key.saved !== false || state.blocked) return null;
+      const later = memory.keyLater;
+      return h("section", { class: "spage-note", "data-tone": "warn", "data-k": "save-key" },
+        h("strong", null, icon("key"), h("span", null, later ? t("Your encryption key isn't saved yet") : t("Save your encryption key now"))),
+        later ? null : h("div", { class: "spage-key", "data-secret": true }, keyValue()),
+        h("p", null, rich(t("Keep it in a password manager or on paper. **Nobody can recover it for you.** Without it and without a connected device, nobody can open the data {where}.", { where: where() }))),
+        h("div", { class: "spage-acts" }, later ? button(t("Show the key"), "keyNow", { kind: "primary" }) : [button(t("I saved the key"), "keySaved", { kind: "primary" }), copyButton("key", t("Copy key")), button(t("Remind me later"), "keyLater")]));
+    }
+
+    const disclosure = (id, title, text, inside) => {
+      const open = memory.open === id;
+      return h("div", { "data-k": `row-${id}` },
+        h("button", { type: "button", class: "spage-row spage-row--open", id: `spage-row-${id}`, "aria-expanded": String(open), "aria-controls": `spage-in-${id}`, "data-act": "open", "data-arg": id }, h("span", null, h("b", null, title), h("small", null, text)), icon("next")),
+        open ? h("div", { class: "spage-inside", id: `spage-in-${id}` }, inside()) : null);
+    };
+    const toggle = (name, title, text, on, extra) => h("div", { class: "spage-row", "data-k": `set-${name}` },
+      h("div", null, h("b", { id: `spage-${name}-label` }, title), h("small", { id: `spage-${name}-text` }, text)), extra,
+      h("label", { class: "core-switch" }, h("input", { type: "checkbox", role: "switch", id: `spage-${name}`, checked: on, "data-set": name, "aria-labelledby": `spage-${name}-label`, "aria-describedby": `spage-${name}-text` }), h("span", { "aria-hidden": "true" })));
+
+    function keyInside() {
+      return [
+        h("p", null, t("Without it nobody can read your data {where}. You need it to add a device by code, and to get back to your data if you lose this computer. Nobody can recover it for you.", { where: where() })),
+        keyBox("row"), h("div", { class: "spage-acts" }, keyButtons("row")),
+        h("small", null, t("Windows protects the key on this computer. Save it before going back to an older Notible, which will ask you to connect again.")),
+      ];
+    }
+    function placeInside() {
+      const c = state.connection;
+      const fact = (name, value) => (value ? h("div", null, h("dt", null, name), h("dd", null, value)) : null);
+      const facts = c.place === "server" ? [
+        fact(t("Address"), c.address), fact(t("Server"), [c.name, c.version].filter(Boolean).join(" ")),
+        fact(t("Certificate"), c.fingerprint ? t("Its own, fingerprint {fingerprint}", { fingerprint: c.fingerprint }) : t("Checked by a trusted authority")),
+      ] : c.place === "drive" ? [fact(t("Account"), c.account), fact(t("Folder"), simple() ? "Notible Sync Simple" : "Notible Sync")] : [fact(t("Folder"), c.path)];
+      if (state.lastResult) facts.push(fact(t("Last sync"), state.lastResult));
+      return [
+        h("dl", { class: "spage-facts", style: "margin:0" }, facts),
+        c.place === "drive" ? h("small", null, t("Images in notes travel only while Sync may read them: Settings → Plugins → Access.")) : null,
+        h("div", { class: "spage-acts" }, button(t("Check connection"), "retry"), state.canChangePlace === false ? null : button(t("Change place…"), "openMove"), c.place === "drive" ? button(t("Sign out of Google"), "signOut", { kind: "danger" }) : null),
+        c.place === "drive" ? h("small", null, [simple() ? t("Signing out stops sync here. Your notes stay on this device.") : t("Signing out stops sync here. Your notes and encryption key stay on this device."), " ", t("It also ends Notible's access at Google, so your other devices may have to sign in again.")]) : null,
+      ];
+    }
+    const simpleWarning = () => simple() && h("p", { "data-k": "simple-warning" }, state.connection.place === "folder"
+      ? t("Anyone with access to this folder can read and change your notes.")
+      : t("Anyone who can open this Google account can read, change and permanently delete your notes, on every device."));
+
+    function connectedView() {
+      const c = state.connection;
+      const s = status();
+      const moving = Boolean(state.transfer) || ["unfinished", "note-open"].includes(state.problem?.code);
+      const tab = memory.tab === "place" ? "place" : "me";
+      // Paused: there is nothing under the boxes to switch, so they are only a picture.
+      const box = (name, ...inside) => (state.blocked ? h("div", { class: "spage-tile" }, inside)
+        : h("button", { type: "button", class: "spage-tile", id: `spage-tab-${name}`, "aria-pressed": String(tab === name), "data-act": "tab", "data-arg": name }, inside, h("small", { class: "spage-more" }, name === "me" ? t("Settings") : t("Details"))));
+      const parts = [
+        h("div", { class: "spage-map", "data-k": "map" },
+          box("me", icon(deviceIcon(state.device?.kind)), h("b", null, deviceName()), state.device?.name ? h("small", null, t("this device")) : null),
+          h("div", { class: "spage-wire", "data-tone": s.tone }, icon(s.icon)),
+          box("place", icon(c.place), h("b", null, placeName(c.place)), h("small", null, c.place === "server" ? c.name || String(c.address ?? "").replace(/^https:\/\//, "") : c.place === "drive" ? c.account || "Notible Sync" : c.path))),
+        h("section", { class: "spage-status", "data-tone": s.tone, "data-k": "status" }, icon(s.icon),
+          h("div", { role: "status" }, h("strong", null, s.title), h("small", null, s.text)),
+          state.blocked || state.problem || state.transfer ? null : button(t("Sync now"), "syncNow", { kind: "primary", off: state.syncing })),
+      ];
+      if (state.problem) parts.push(problemCard(state.problem));
+      if (state.transfer) {
+        const { sent, total, waitUntil } = state.transfer;
+        parts.push(h("section", { class: "spage-part", "data-k": "transfer" },
+          total ? h("div", { class: "spage-bar", role: "progressbar", "aria-label": t("Images sent"), "aria-valuemin": 0, "aria-valuemax": total, "aria-valuenow": sent ?? 0 }, h("i", { style: `width:${Math.round(100 * (sent ?? 0) / total)}%` })) : null,
+          total ? h("p", null, t("Images sent: {sent} of {total}.", { sent: sent ?? 0, total })) : null,
+          waitUntil && until(waitUntil) > 0 ? h("p", null, t("The server asked us to wait. We go on in {seconds} s.", { seconds: until(waitUntil) })) : null));
+      }
+      parts.push(saveKeyCard(), waitingCard());
+      if (state.blocked) return parts;
+
+      const devices = state.devices ?? [];
+      parts.push(h("section", { class: "spage-part", "data-k": "devices" },
+        h("h4", null, t("Other devices")),
+        h("div", { class: "spage-others" },
+          devices.map((d) => h("div", { class: "spage-tile", "data-k": `device-${d.id}` }, icon(deviceIcon(d.kind)), h("b", null, d.name || t("Unnamed device")), h("small", null, d.movedTo ? t("now syncs somewhere else") : d.lastSeen ? t("sent changes {when}", { when: when(d.lastSeen) }) : t("hasn't sent changes yet")))),
+          simple()
+            ? h("div", { class: "spage-tile", "data-empty": true, "data-k": "add" }, icon("plus"), h("b", null, t("Another computer")), h("small", null, t("Choose the same place on it. That's all.")))
+            : h("button", { type: "button", class: "spage-tile", id: "spage-add", "data-empty": true, "data-k": "add", "data-act": "openAdd", disabled: moving }, icon("plus"), h("b", null, t("Add a device")), h("small", null, moving ? t("when the first transfer is done") : c.place === "server" ? t("shows a link") : t("shows the steps")))),
+        devices.length ? null : h("small", null, t("No other device has sent anything yet."))),
+      simpleWarning());
+
+      if (tab === "place") {
+        parts.push(h("section", { class: "spage-part", "data-k": "tab-place" }, h("h4", null, placeName(c.place)), placeInside()));
+      } else {
+        const { auto = true, minutes = 15, notices = true } = state.settings ?? {};
+        parts.push(h("section", { class: "spage-part", "data-k": "tab-me" }, h("h4", null, deviceName()), h("div", { class: "spage-rows" },
+          keyValue() ? disclosure("key", t("Encryption key"), t("Save it before you need it"), keyInside) : null,
+          toggle("auto", t("Sync automatically"), t("When Notible starts, a minute after a change, and at least every so many minutes"), auto,
+            h("input", { class: "spage-input", type: "number", min: 1, max: 1440, id: "spage-minutes", value: String(memory.minutes ?? minutes), "data-field": "minutes", "data-set": "minutes", disabled: !auto, "aria-label": t("Minutes between syncs") })),
+          toggle("notices", t("Tell me about merged changes"), t("When a version from another device won, a deleted note came back, or a conflict copy was made"), notices),
+          h("div", { class: "spage-row", "data-k": "set-name" }, h("div", null, h("b", null, h("label", { for: "spage-device-name", style: "font:inherit;color:inherit" }, t("This device's name"))), h("small", null, t("Your other devices show it under this name."))),
+            h("input", { class: "spage-input", type: "text", "data-name": true, id: "spage-device-name", maxlength: 80, value: memory.rename ?? state.device?.name ?? "", "data-field": "rename", "data-set": "name", autocomplete: "off" })),
+          h("div", { class: "spage-row", "data-k": "set-disconnect" }, h("div", null, h("b", null, t("Disconnect this device")), h("small", null, simple() ? t("Your notes stay here and sync stops.") : t("Your notes stay here. The encryption key is removed from this device."))),
+            button(t("Disconnect…"), "openDisconnect", { kind: "danger" })))));
+      }
+      return parts;
+    }
+
+    // ----------------------------------------------------------------- dialogs
+    const qr = ({ size, cells }) => {
+      let d = "";
+      for (let i = 0; i < cells.length; i += 1) if (cells[i] === "1" || cells[i] === 1) d += `M${i % size} ${Math.floor(i / size)}h1v1h-1z`;
+      // A QR code scans only as real black on white, in either theme.
+      const paper = h("path", { d: `M-4 -4h${size + 8}v${size + 8}h-${size + 8}z` });
+      paper.setAttribute("fill", "white");
+      const ink = h("path", { d });
+      ink.setAttribute("fill", "black");
+      return h("svg", { class: "spage-qr", viewBox: `-4 -4 ${size + 8} ${size + 8}`, role: "img", "aria-label": t("QR code with the connection link") }, paper, ink);
+    };
+    const dialogs = {
+      add: {
+        title: () => t("Add a device"),
+        view: () => {
+          const { place } = state.connection;
+          if (place !== "server") return [
+            h("p", null, t("The new device needs the same place and your encryption key. There is no link for this.")),
+            steps(t("Copy the key and move it safely to the new device."), [t("There, open"), " ", path(t("Settings"), t("Sync"))],
+              rich(t("Choose **Yes, connect this device**, then **{place}**.", { place: placeName(place) })), t("Paste the key.")),
+            keyBox("add"), h("div", { class: "spage-acts" }, copyButton("key", t("Copy key"), "primary"), button(memory.showKey === "add" ? t("Hide key") : t("Show key"), "toggleKey", { arg: "add" })),
+            list(["warn", t("Whoever has the key and access to this place can read your notes.")]),
+          ];
+          const invite = state.invite ?? {};
+          if (invite.problem) {
+            const old = invite.problem.code === "server-no-invite";
+            return [h("section", { class: "spage-note", "data-tone": "warn" }, h("div", { role: "alert" }, h("strong", null, icon("warn"), h("span", null, old ? t("This server can't make links yet") : t("The server didn't make a link")))),
+              h("p", null, old ? t("Links need Notible Server 1.0 or later. Until you update it, use a code and your encryption key.") : invite.problem.detail || t("Check the connection and try again, or use a code and your encryption key.")),
+              old ? null : h("div", { class: "spage-acts" }, button(t("Try again"), "createInvite", { kind: "primary" }))),
+            steps([t("In the server panel open"), " ", path(t("Devices"), t("Add a device")), " ", t("and create a code.")], rich(t("On the new device choose **Yes, connect this device**, then **I have a code and key**.")), [t("The key is here:"), " ", keyPath()])];
+          }
+          if (!invite.link) return [h("p", { role: "status" }, t("Making a link…"))];
+          const left = invite.expiresAt ? until(invite.expiresAt) : null;
+          if (left === 0) return [h("p", { role: "status" }, t("This link has expired.")), h("div", { class: "spage-acts" }, button(t("Make a new link"), "createInvite", { kind: "primary" }))];
+          return [
+            h("p", null, t("This link connects one new device to your notes. It works once."), " ", left ? t("Time left: {time}.", { time: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` }) : t("It works for 10 minutes.")),
+            steps(t("Copy the link and move it safely to the new device."), [t("There, open"), " ", path(t("Settings"), t("Sync"))], rich(t("Choose **Yes, connect this device** and paste the link."))),
+            memory.showLink ? h("div", { class: "spage-key", "data-secret": true }, invite.link) : null,
+            memory.showLink && invite.qr ? qr(invite.qr) : null,
+            h("div", { class: "spage-acts" }, copyButton("link", t("Copy link"), "primary"), button(memory.showLink ? t("Hide link and QR code") : t("Show link and QR code"), "toggleLink")),
+            list(["warn", invite.hasKey === false ? t("This device has no encryption key, so the new device will ask for it.") : t("The link contains your encryption key. Whoever has it can read your notes, so don't show it to anyone.")]),
+            invite.code ? h("p", null, rich(t("Can't move a link? On the new device choose **I have a code and key**, type the code **{code}** and the encryption key from this page.", { code: invite.code }))) : null,
+          ];
+        },
+        close: () => { memory.showLink = false; call("closeInvite"); },
+      },
+      disconnect: {
+        title: () => t("Disconnect this device?"),
+        view: () => [
+          list(["ok", t("Your notes stay on this device.")],
+            ["ok", t("We send your last changes first.")],
+            ["ok", simple() ? t("The shared notes and their encryption key stay {where}, so you can connect again. Your other devices keep syncing.", { where: where() }) : t("The encrypted notes stay {where}. Your other devices keep syncing.", { where: where() })],
+            state.connection.place === "server" ? null : ["muted", t("When no device uses them any more, you can delete the “{folder}” folder there.", { folder: simple() ? "Notible Sync Simple" : "Notible Sync" })],
+            simple() ? null : ["warn", rich(t("**The encryption key is removed from this device.** You need it to connect again. If no other device has it and you haven't saved a copy, nobody can open the data {where} again.", { where: where() }))]),
+          keyValue() ? [keyBox("disconnect"), h("div", { class: "spage-acts" }, keyButtons("disconnect"))] : null,
+          h("div", { class: "spage-acts" }, h("span", { class: "spage-gap" }), button(t("Cancel"), "closeDialog", { id: "spage-cancel" }), button(simple() ? t("Disconnect") : t("Disconnect and remove the key"), "disconnect", { kind: "danger" })),
+        ],
+        open: () => { if (keyValue() && state.key.saved !== true) memory.showKey = "disconnect"; },
+      },
+      reset: {
+        title: () => t("Start over?"),
+        view: () => [
+          list(["ok", t("Your notes stay on this device.")],
+            simple() ? null : ["warn", keyValue() ? t("The saved connection and encryption key are removed from this device. Save the key first: you need it to open the existing data.") : t("The saved connection and encryption key are removed from this device. We can't read the key, so make sure another device has it or you saved a copy.")]),
+          keyValue() ? [h("div", { class: "spage-key", "data-secret": true }, keyValue()), h("div", { class: "spage-acts" }, copyButton("key", t("Copy key")))] : null,
+          h("div", { class: "spage-acts" }, h("span", { class: "spage-gap" }), button(t("Cancel"), "closeDialog", { id: "spage-cancel" }), button(t("Remove and start over"), "startOver", { kind: "danger" })),
+        ],
+      },
+      move: {
+        title: () => t("Change the place?"),
+        view: () => [
+          list(["ok", t("We sync this device once more before anything changes.")], ["ok", simple() ? t("The shared notes and their encryption key stay {where}.", { where: where() }) : t("The encrypted notes stay {where}. To use them again you need the encryption key you have now.", { where: where() })],
+            ["warn", t("Sync all your devices first and stop editing. Then change the place on each of them, because the old place gets no more changes.")]),
+          h("div", { class: "spage-acts" }, h("span", { class: "spage-gap" }), button(t("Cancel"), "closeDialog", { id: "spage-cancel" }), button(t("Choose a new place"), "changePlace", { kind: "primary" })),
+        ],
+      },
+    };
+    function openDialog(name) {
+      if (dialog || !modal) return;
+      dialogs[name].open?.();
+      const own = { name, body: null, handle: null };
+      dialog = own;
+      own.handle = modal({
+        title: dialogs[name].title(),
+        mount: ({ container: place }) => {
+          own.body = doc.createElement("div");
+          own.body.className = "spage";
+          own.body.setAttribute("data-dialog", name);
+          listen(own.body);
+          place.append(own.body);
+          paint();
+          own.body.querySelector("#spage-cancel")?.focus();
+          return { dispose: () => { own.body?.remove(); if (dialog === own) { dialog = null; memory.showKey = null; dialogs[name].close?.(); paint(); } } };
+        },
+      });
+    }
+    const closeDialog = () => dialog?.handle?.dispose();
+
+    // ----------------------------------------------------------------- actions
+    /** Run a caller's action. The promise it returns only means "finished"; the outcome arrives through update(). */
+    async function call(name, arg) {
+      if (busy.has(name) || !actions[name]) return;
+      if (name === "connect" || name === "checkServer") memory.ledBack = null;
+      busy.add(name);
+      paint();
+      try {
+        await actions[name](arg);
+      } catch (error) {
+        const problem = { code: "unknown", detail: String(error?.message ?? error) };
+        state = state.connection ? { ...state, problem } : { ...state, setup: { ...state.setup, problem } };
+      } finally {
+        busy.delete(name);
+        advance();
+        paint();
+      }
+    }
+    /** A checked server moves the setup on by itself; a wrong entry leads back to its field. */
+    function advance() {
+      // Connected: what was typed, a key included, is no longer needed.
+      if (state.connection) { if (memory.step) forget(); return; }
+      const wrong = online().problem?.code;
+      if (!wrong) memory.ledBack = null;
+      // Once for each answer, or Next would lead straight back here.
+      if (wrong && wrong !== memory.ledBack && !busy.has("connect") && !busy.has("checkServer") && (memory.role || (simple() && memory.place)) && ["bad-code", "bad-link", "wrong-key", "key-missing", "link-mismatch", "no-server", "empty", "folder-denied"].includes(wrong)) {
+        memory.ledBack = wrong;
+        // Something else answered: the token fields are the way on, and stay while the user types.
+        if (wrong === "no-server") memory.outsideOpen = memory.accessOpen = true;
+        if (memory.step !== "connect") {
+          if (wrong === "bad-code" || wrong === "wrong-key") memory.code = "";
+          if (wrong === "wrong-key" || wrong === "key-missing") memory.otherKey = true;
+          go("connect");
+        }
+      }
+      if (memory.asked !== "server" || busy.has("checkServer")) return;
+      if (online().problem) memory.asked = null;
+      else if (online().server) { memory.asked = null; go(route().includes("check") ? "check" : "notes"); }
+    }
+    const commands = {
+      pickRole: (role) => { memory.role = role; memory.via = "link"; if (role === "other" && !places().includes(memory.place)) memory.place = places()[0]; go(role === "other" ? "connect" : "place"); if (online().problem) call("dismissProblem"); },
+      pickWay: (place) => { memory.place = place; memory.asked = null; if (online().problem) call("dismissProblem"); },
+      pickVia: (via) => { memory.via = via; memory.asked = null; focusHeading = true; },
+      otherKey: () => { memory.otherKey = true; },
+      toggleOutside: () => { memory.outsideOpen = !memory.outsideOpen; },
+      toggleAccess: () => { memory.accessOpen = !memory.accessOpen; },
+      useServer: (origin) => { memory.address = origin; },
+      reveal: (name) => { memory.reveal = memory.reveal === name ? null : name; },
+      back: () => { const all = route(); memory.same = false; go(all[Math.max(0, all.indexOf(step()) - 1)]); if (step() === "start") memory.role = null; },
+      next: () => {
+        const at = step();
+        if (at === "connect" && memory.place === "server") { memory.asked = "server"; memory.same = false; call("checkServer", form()); return; }
+        if (at === "notes") { call("connect", form()); return; }
+        go(route()[route().indexOf(at) + 1]);
+        if (online().problem) call("dismissProblem");
+      },
+      // Knowingly the first one here, with the key that was typed or kept.
+      goFirst: () => { call("connect", { ...form(), role: "first" }); },
+      connectWithServerKey: () => { call("connect", { ...form(), replaceKey: true }); },
+      tab: (tab) => { memory.tab = tab; },
+      open: (id) => { memory.open = memory.open === id ? null : id; memory.showKey = null; },
+      toggleKey: (id) => { memory.showKey = memory.showKey === id ? null : id; },
+      toggleLink: () => { memory.showLink = !memory.showLink; },
+      keyLater: () => { memory.keyLater = true; },
+      keyNow: () => { memory.keyLater = false; },
+      copy: async (what) => {
+        try { await doc.defaultView.navigator.clipboard.writeText(what === "link" ? state.invite.link : keyValue()); said.copied = what; } catch { said.copied = `!${what}`; if (what === "link") memory.showLink = true; }
+        setTimeout(() => { said.copied = null; paint(); }, 2500);
+      },
+      openAdd: () => { openDialog("add"); if (state.connection.place === "server") call("createInvite"); },
+      openDisconnect: () => openDialog("disconnect"),
+      openReset: () => openDialog("reset"),
+      openMove: () => openDialog("move"),
+      closeDialog,
+      disconnect: (how) => { closeDialog(); forget(); call("disconnect", { anyway: how === "anyway" }); },
+      startOver: () => { closeDialog(); forget(); call("startOver"); },
+      signOut: (how) => { call("signOut", { anyway: how === "anyway" }); },
+      connectAnyway: () => { call("connect", { ...form(), anyway: true }); },
+      changePlace: (how) => { closeDialog(); forget(); call("changePlace", { anyway: how === "anyway" }); },
+      connectAgain: () => { forget(); call("connectAgain"); },
+      connectNewPlace: () => { forget(); call("connectNewPlace"); },
+      connectAsNew: () => { forget(); call("connectAsNew"); },
+    };
+    /** A new setup starts from the caller's `setup.start`, not from old answers. */
+    function forget() { for (const name of Object.keys(memory)) if (!["tab", "open"].includes(name)) delete memory[name]; }
+
+    function listen(node) {
+      node.addEventListener("click", (event) => {
+        const target = event.target.closest?.("[data-act]");
+        if (!target || target.disabled || target.getAttribute("aria-disabled") === "true") return;
+        const { act, arg } = target.dataset;
+        const done = commands[act] ? commands[act](arg) : void call(act, arg);
+        Promise.resolve(done).then(paint);
+        paint();
+      });
+      node.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const next = event.target.querySelector("button[type=submit]");
+        if (!next || next.disabled || next.getAttribute("aria-disabled") === "true") return;
+        commands.next();
+        paint();
+      });
+      node.addEventListener("input", (event) => {
+        const input = event.target;
+        const name = input.dataset?.field;
+        if (!name) return;
+        if (name === "code" || name === "key") {
+          const size = name === "code" ? 4 : 5;
+          const before = compact(input.value.slice(0, input.selectionStart ?? input.value.length)).length;
+          const next = grouped(input.value, size);
+          if (next !== input.value) {
+            input.value = next;
+            const caret = before + Math.max(0, Math.ceil(before / size) - 1);
+            input.setSelectionRange(caret, caret);
+          }
+        }
+        memory[name] = input.value;
+        if (!state.connection && online().problem) call("dismissProblem");
+        if (["address", "code", "link", "accessId", "accessSecret"].includes(name)) memory.asked = null;
+        paint();
+      });
+      node.addEventListener("change", (event) => {
+        const input = event.target;
+        const { pick, set, field: name } = input.dataset ?? {};
+        if (pick === "place") { memory.place = input.value; if (online().problem) call("dismissProblem"); }
+        else if (pick === "same") memory.same = input.checked;
+        else if (set === "name") { const value = input.value.trim(); delete memory.rename; call("setSetting", { name: value }); }
+        else if (set === "minutes") { delete memory.minutes; call("setSetting", { minutes: Math.min(1440, Math.max(1, Math.round(Number(input.value)) || 15)) }); }
+        else if (set) call("setSetting", { [set]: input.checked });
+        else if (name) memory.touched = { ...memory.touched, [name]: true };
+        paint();
+      });
+    }
+
+    // ---------------------------------------------------------------- painting
+    function view() {
+      if (state.connection) return connectedView();
+      if (state.blocked && state.problem) return [problemCard(state.problem)];
+      const from = state.setup?.start;
+      if (from && !memory.role && !memory.started) Object.assign(memory, from, { started: true });
+      return [state.problem ? problemCard(state.problem) : null, ...setupView()];
+    }
+    function paint() {
+      if (!alive) return;
+      const held = doc.activeElement;
+      const inside = body.contains(held);
+      patchChildren(body, view().flat(Infinity).filter(Boolean));
+      if (dialog?.body) patchChildren(dialog.body, dialogs[dialog.name].view().flat(Infinity).filter(Boolean));
+      // The control in use is gone, or a new step began: say where we are now.
+      if (!dialog && (focusHeading || (inside && !body.contains(held)))) {
+        focusHeading = false;
+        const heading = body.querySelector("h3") ?? body.querySelector("button:not(:disabled)");
+        heading?.focus();
+      }
+      clearTimeout(timer);
+      const counting = [state.problem?.retryAt, state.transfer?.waitUntil, dialog?.name === "add" && state.invite?.expiresAt].some((ms) => ms && until(ms) > 0);
+      timer = setTimeout(paint, counting ? 1000 : 30_000);
+      timer.unref?.();
+    }
+
+    listen(body);
+    container.append(root);
+    advance();
+    paint();
+    return {
+      update(next) { state = next; advance(); paint(); },
+      dispose() { closeDialog(); alive = false; clearTimeout(timer); root.remove(); },
+    };
+  }
+
+  return { mount, grouped, isLink, isCode, isKey, isAddress };
+})();
+// </sync-page>
+
+// <sync-panel>
+// SYNC-PANEL (NO-460): the wiring between sync-page.js and the sync itself.
+// The same text in both plugins, like the page: this file is the source and
+// `node scripts/sync-page-inline.mjs` copies it between the sync-panel markers.
+// It keeps what a page can't: the picked folder, a Google sign-in that isn't in
+// use yet, a checked server. The plugin around it gives `serverPanel` (null in
+// Sync Simple), `switchTarget`, `finalSync` and the transports.
+
+/**
+ * Google's sign-in for a place that isn't connected yet. It is written to the
+ * real storage only by `connect`, so trying another account or cancelling
+ * leaves the connected place as it was.
+ */
+function draftGoogle(sync) {
+  const { storage, oauth } = sync.context;
+  const own = { refreshToken: storage.get("drivePaused") ? undefined : storage.get("refreshToken") };
+  const draft = new Google({
+    get: (key) => (["refreshToken", "drivePaused", "folderId", "mediaFolderId"].includes(key) ? own[key] : storage.get(key)),
+    set: (key, value) => { own[key] = value; },
+    delete: (key) => { delete own[key]; },
+    commit: async (changes) => { Object.assign(own, changes); },
+  }, oauth);
+  draft.started = own.refreshToken;
+  return draft;
 }
+
+/** What went wrong, as a problem of the page. The page has the words; `detail` is for whoever has to look further. */
+export function problemOf(sync, error, { path, remote = sync.remote } = {}) {
+  if (error?.pageProblem) return error.pageProblem;
+  if (error?.recoveryKey || sync.context.storage.pairingFailed) return { code: "not-saved" };
+  if (error?.keyProblem) return { code: error.keyProblem };
+  const detail = String(error?.message ?? error ?? "").slice(0, 400);
+  const folder = path && folderProblem(error, path, Boolean(remote?.listedMedia));
+  if (folder) return folder;
+  if (/^(Sign-in (timed out|was declined|failed)|Could not open Google sign-in)/i.test(detail)) return { code: "google-not-signed-in" };
+  if (error?.full || /os error (112|39|28)\b|insufficient storage|storageQuotaExceeded/i.test(detail)) return { code: "full" };
+  if (/Reading pasted images is switched off/.test(detail)) return { code: "image-access" };
+  if (/(returned|:) 429\b|rateLimitExceeded/i.test(detail)) return { code: "too-many" };
+  if (error?.retryDrive || /(returned|:) 5\d\d\b|^Google token re(quest|fresh) failed|failed to fetch|NetworkError/i.test(detail)) return { code: "offline" };
+  return serverPanel?.problem(error) ?? { code: "unknown", detail };
+}
+
+const asked = (code, more) => Object.assign(new Error(code), { pageProblem: { code, ...more } });
+
+export function mountPanel(sync, container) {
+  const { storage, data, ui, i18n } = sync.context;
+  const api = data.sync;
+  // Both live as long as the plugin runs: the page itself sends people to
+  // Backups and Plugins, and they come back to the same step.
+  const memory = sync.pageMemory ??= {};
+  const draft = sync.pageDraft ??= {};
+  const places = [...(serverPanel && api.server ? ["server"] : []), "drive", ...(api.folder ? ["folder"] : [])];
+  let page = null;
+  let counts = null;
+  let disposed = false;
+
+  const place = () => (sync.target?.kind === "server" ? "server" : sync.remote instanceof SharedFolder ? "folder" : "drive");
+  const paired = () => Boolean((SIMPLE || storage.get("key")) && (sync.target || sync.remote.signedIn() || storage.get("lastSync")));
+  function start(from = null, movingFrom = null) {
+    draft.setup = { start: from && { ...from, place: places.includes(from.place) ? from.place : places[0] }, canCancel: paired(), movingFrom };
+    draft.folder = !movingFrom && sync.target?.path ? sync.target : null;
+    draft.drive = draftGoogle(sync);
+    draft.checked = draft.notice = null;
+    void count();
+  }
+  async function releaseFolder() {
+    const { folder } = draft;
+    draft.folder = null;
+    if (folder && folder.id !== sync.target?.id) await api.folder?.forget(folder.id).catch(() => {});
+  }
+  async function count() {
+    const rows = (await api.export()).objects.filter((row) => !row.trashed_at);
+    const of = (type) => rows.filter((row) => row.type === type).length;
+    counts = { notes: of("note"), tasks: of("task"), images: mediaNamesOf(rows).length };
+    counts.other = rows.length - counts.notes - counts.tasks;
+    paint();
+  }
+
+  // ------------------------------------------------------------ state for the page
+  function liveProblem() {
+    const { remote, status, target } = sync;
+    // A move notice carries the device's id. People know it by its name.
+    if (sync.placeProblem) return { ...sync.placeProblem, device: Object.entries(storage.get("peers") ?? {}).find(([id]) => id.split(".")[0] === sync.placeProblem.device)?.[1].name };
+    // Connected, so it isn't a typing error: another device uses another key.
+    if (sync.keyProblem) return SIMPLE ? { code: sync.keyProblem } : { code: "unread", devices: [{ reason: "key" }] };
+    if (remote instanceof Google && !remote.signedIn()) return { code: "google-signed-out", own: Boolean(draft.signedOut) };
+    const error = remote.problem ?? (status.state === "error" ? sync.pageError : null);
+    if (error?.unfinished) {
+      const { waiting = [] } = sync;
+      const held = waiting.find((item) => item.reason === "open");
+      const clock = waiting.find((item) => item.reason === "clock");
+      return held ? { code: "note-open", title: held.name } : clock ? { code: "clock", device: clock.device, until: clock.until } : { code: "unfinished" };
+    }
+    if (error) {
+      const found = problemOf(sync, error, { path: target?.path });
+      return found.code === "offline" ? { ...found, since: remote.contact || undefined, retryAt: sync.retryAt } : found;
+    }
+    if (sync.strangeKey) return { code: "key-file" };
+    if (sync.unread.length) return { code: "unread", devices: sync.unread };
+    if (status.state === "error" && !sync.waiting?.length) return { code: "unknown", detail: status.text };
+    return target?.moving && status.state !== "busy" ? { code: "unfinished" } : null;
+  }
+  function state() {
+    const { setup, recoveryKey } = draft;
+    const blocked = Boolean(storage.pairingFailed || recoveryKey);
+    const key = recoveryKey ?? storage.get("key");
+    const problem = blocked ? { code: "not-saved" } : draft.notice ?? (setup ? null : liveProblem());
+    const working = draft.finishing || sync.status.state === "busy";
+    const devices = Object.entries(storage.get("peers") ?? {})
+      .sort(([, a], [, b]) => (b.writtenAt ?? 0) - (a.writtenAt ?? 0))
+      .map(([id, peer]) => ({ id, name: peer.name, lastSeen: peer.writtenAt, movedTo: sync.moves?.get(id.split(".")[0])?.place }));
+    return {
+      edition: SIMPLE ? "simple" : "full", places, blocked, problem, devices,
+      device: { name: sync.deviceName(), kind: "computer" }, local: counts,
+      key: SIMPLE || !key ? null : { value: key, saved: Boolean(storage.get("keySaved")) },
+      connection: setup ? null : {
+        place: place(), role: storage.get("syncRole") ?? "other", path: sync.target?.path,
+        name: sync.target?.name, version: sync.target?.version, address: sync.target?.origin, fingerprint: sync.target?.fingerprint,
+      },
+      setup: setup && { ...setup, folder: draft.folder, google: { signedIn: draft.drive.signedIn() } },
+      syncing: working, lastSync: storage.get("lastSync"), lastResult: sync.lastResult,
+      pending: Boolean(storage.get("pendingSince")),
+      transfer: sync.target?.moving && !setup && !problem ? sync.progress ?? {} : null,
+      waiting: setup ? [] : sync.waiting ?? [], invite: draft.invite,
+      settings: { auto: storage.get("auto") ?? true, minutes: storage.get("intervalMinutes") ?? DEFAULT_INTERVAL_MINUTES, notices: storage.get("mergeNotices") ?? true },
+    };
+  }
+  const paint = () => { if (!disposed) page?.update(state()); };
+
+  // ---------------------------------------------------------------------- actions
+  function clearProblem() {
+    draft.notice = null;
+    if (draft.setup) draft.setup.problem = null;
+  }
+  /** What a run finds is in the status, which outlives this page and clears by itself. */
+  async function run() {
+    clearProblem();
+    await sync.run().catch(() => {});
+  }
+  /** One more sync before the user leaves a place. Null: go on. */
+  async function last(action, anyway) {
+    if (anyway || (action === "move" && sync.placeProblem?.code === "moved")) return null;
+    draft.finishing = true;
+    paint();
+    try {
+      const issue = await finalSync(sync, action);
+      // Written by others and not taken in here: it stays behind in the old place.
+      const behind = action === "move" ? sync.waiting?.filter((item) => ["plugin", "clock", "space", "refused", "rejected"].includes(item.reason)) ?? [] : [];
+      if (!issue && behind.length) return { code: "last-sync", action, sent: true, items: behind.filter((item) => item.name) };
+      return issue && { ...issue, items: issue.items ?? (issue.sent ? sync.waiting?.filter((item) => item.name) : issue.known) };
+    } finally { draft.finishing = false; }
+  }
+  /** A folder or Google Drive. The server has its own way in, `serverPanel.connect`. */
+  async function connectPlace(form, stored) {
+    const next = form.place === "folder" ? draft.folder : null;
+    if (form.place === "folder" && !next) throw asked("folder-missing");
+    const { drive } = draft;
+    const remote = next ? transport(sync.context, next) : drive;
+    draft.remote = remote;
+    if (!remote.signedIn()) throw asked("google-signed-out");
+    const empty = await sync.checkEmpty(remote, form.role ?? "other", { path: next?.path });
+    if (empty) throw asked("empty", empty);
+    let key = stored;
+    if (!SIMPLE) {
+      if (form.key) { try { key = migrationKey(null, null, form.key); } catch { throw asked("wrong-key"); } }
+      if (!key && form.role === "other") throw asked("key-missing");
+      await checkPlaceKey(remote, key ? decodeKey(key) : null, ownNames(remote, await api.export()));
+      key ??= encodeKey(crypto.getRandomValues(new Uint8Array(32)));
+    }
+    const account = !next && drive.refreshToken !== storage.get("refreshToken");
+    if (account || next?.id !== sync.target?.id || !sync.remote.signedIn())
+      await switchTarget(sync, next, key, { account: next ? undefined : drive.refreshToken });
+    else if (stored !== key) {
+      await savePairing(storage, { key });
+      await sync.forgetLineage();
+      sync.seen = new Map();
+      sync.pushedDigest = undefined;
+      sync.keyProblem = null;
+      sync.unread = [];
+    }
+    if (stored && stored !== key) storage.set("checkMedia", true);
+  }
+
+  let stopSignIn = null;
+  const actions = {
+    dismissProblem: clearProblem,
+    count,
+    async chooseFolder() {
+      const picked = await api.folder.pick(SIMPLE);
+      if (!picked) return;
+      if (!draft.setup) start({ place: "folder", role: SIMPLE ? null : "other" });
+      await releaseFolder();
+      draft.folder = picked;
+      clearProblem();
+    },
+    async signIn() {
+      clearProblem();
+      const remote = draft.setup ? draft.drive : sync.remote;
+      const stopped = new Promise((resolve) => { stopSignIn = () => resolve(true); });
+      // Core waits three minutes for the browser. The user may stop waiting
+      // sooner; finishing in the browser after that still counts.
+      const signing = remote.signIn().then(() => { draft.signedOut = false; clearProblem(); paint(); });
+      signing.catch(() => {});
+      if (await Promise.race([signing, stopped])) return;
+      if (!draft.setup) await run();
+    },
+    stopSignIn: () => stopSignIn?.(),
+    async signOut({ anyway } = {}) {
+      clearProblem();
+      // In a setup nothing is connected yet: only forget which account was picked.
+      if (draft.setup) { await savePairing(draft.drive.storage, { refreshToken: undefined }); draft.drive = Object.assign(new Google(draft.drive.storage, sync.context.oauth), { started: undefined }); return; }
+      if ((draft.notice = await last("signOut", anyway))) return;
+      await sync.remote.signOut();
+      await sync.forgetLineage();
+      draft.signedOut = true;
+    },
+    async connect(form) {
+      const { setup } = draft;
+      clearProblem();
+      setup.busy = true;
+      paint();
+      try {
+        if (setup.movingFrom) {
+          setup.busy = t("Syncing this device once more…");
+          const issue = await last("move", form.anyway);
+          // The user has already said to go on without these.
+          const agreed = new Set(setup.agreed?.map((item) => item.id ?? item.name));
+          if (issue && !(issue.items?.length && issue.items.every((item) => agreed.has(item.id ?? item.name)))) { setup.problem = issue; return; }
+          setup.busy = true;
+          paint();
+        }
+        while (sync.applying) await sync.running;
+        const stored = storage.get("key");
+        const name = form.deviceName || sync.deviceName();
+        if (form.place === "server") await serverPanel.connect(sync, draft.checked, form, name, stored);
+        else await connectPlace(form, stored);
+        if (stored !== storage.get("key")) storage.delete("keySaved");
+        await savePairing(storage, { deviceName: name });
+        storage.set("syncRole", form.role ?? "other");
+        draft.setup = draft.checked = draft.drive = null;
+        draft.signedOut = false;
+        await releaseFolder();
+      } finally { setup.busy = false; }
+      void run();
+    },
+    async cancelSetup() {
+      await releaseFolder();
+      draft.setup = draft.checked = draft.drive = null;
+      clearProblem();
+    },
+    async changePlace({ anyway }) {
+      const agreed = anyway ? draft.notice?.items : null;
+      clearProblem();
+      const issue = await last("move", anyway);
+      if (issue) { draft.notice = issue; return; }
+      start(null, place());
+      draft.setup.agreed = agreed;
+    },
+    async disconnect({ anyway }) {
+      clearProblem();
+      if ((draft.notice = await last("disconnect", anyway))) return;
+      const device = sync.deviceName();
+      const left = await switchTarget(sync, null, undefined, { disconnect: true });
+      storage.delete("keySaved");
+      start();
+      if (left === false) draft.notice = { code: "still-listed", device };
+    },
+    connectNewPlace() { start({ place: sync.placeProblem?.place, role: SIMPLE ? null : "other" }); },
+    connectAgain() { start({ role: "other", place: place(), otherKey: sync.unread.length > 0 || Boolean(sync.keyProblem) }); },
+    async keepOldPlace() { sync.keepOldPlace(); await run(); },
+    async ignoreUnread() { sync.ignoreUnread(); await run(); },
+    syncNow: run,
+    async retry() {
+      if (place() === "server") await serverPanel.look(sync);
+      if (!sync.remote.problem) await run();
+      sync.watchFolder?.();
+    },
+    async checkServer(form) {
+      clearProblem();
+      const { setup } = draft;
+      draft.checked = setup.server = null;
+      [draft.checked, setup.server] = await serverPanel.check(sync, form);
+    },
+    async findServers() { draft.setup.found = await api.server.discover(); },
+    async createInvite() {
+      const token = draft.invite = {};
+      const invite = await serverPanel.invite(sync).catch((error) => ({ problem: problemOf(sync, error) }));
+      if (draft.invite === token) draft.invite = invite;
+    },
+    closeInvite() { draft.invite = null; },
+    keySaved() { storage.set("keySaved", true); },
+    async setSetting(change) {
+      if (change.name != null) await savePairing(storage, { deviceName: change.name });
+      if (change.notices != null) storage.set("mergeNotices", change.notices);
+      if (change.auto != null) storage.set("auto", change.auto);
+      if (change.minutes != null) storage.set("intervalMinutes", change.minutes);
+      if (change.minutes != null || change.auto != null) sync.onScheduleChanged?.();
+    },
+    openItem: (id) => ui.openObject(id),
+    openPlugins: (id) => ui.openPluginSettings(id || PLUGIN_ID),
+    ...(typeof ui.openSyncConflicts === "function" ? { reviewConflicts: () => ui.openSyncConflicts() } : {}),
+  };
+  const guarded = Object.fromEntries(Object.entries(actions).map(([name, action]) => [name, async (arg) => {
+    try { await action(arg); }
+    catch (error) {
+      if (error?.recoveryKey) draft.recoveryKey = error.recoveryKey;
+      const { setup } = draft;
+      const found = problemOf(sync, error, setup ? { path: draft.folder?.path, remote: draft.remote } : { path: sync.target?.path });
+      if (setup) setup.problem = found;
+      else draft.notice = found;
+    } finally { paint(); }
+  }]));
+
+  if (!draft.setup && !paired()) start();
+  // Someone who already syncs is reminded of the key without showing it at once.
+  if (!draft.setup && !storage.get("keySaved")) memory.keyLater ??= true;
+  page = syncPage.mount(container, { t, locale: () => i18n?.locale ?? "en", state: state(), memory, modal: (options) => ui.modal(options), actions: guarded });
+  const off = sync.onStatus(paint);
+  void count().catch(() => {});
+  return { dispose() { disposed = true; off(); page.dispose(); } };
+}
+
+/** The page while nothing may sync: a restored or copied workspace, or a saved connection that can't be read. */
+export function pausedPanel(plugin, context, container, recovery, key) {
+  let panel, active = true;
+  const code = !recovery ? "unreadable" : recovery.copied ? "copied" : "restored";
+  const state = (more) => ({ edition: SIMPLE ? "simple" : "full", blocked: true, key: SIMPLE ? null : { value: recovery?.key ?? key }, problem: { code, ...more } });
+  // The page has just said what this does and the user chose it: don't ask twice.
+  const agreed = { ...context, ui: { ...context.ui, confirm: async () => true } };
+  const resume = (mode) => async () => {
+    let storage;
+    try { storage = mode === "new" ? await reconnect(agreed, recovery) : await recoverPairing(agreed, mode === "reset"); }
+    catch { if (active) panel.update(state({ tried: Date.now() })); return; }
+    if (!storage || !active) return;
+    panel.dispose();
+    if (storage.workspaceChanged) { panel = pausedPanel(plugin, context, container, storage); return; }
+    plugin.startSync({ ...context, storage }, plugin._disposables[0]);
+    panel = mountPanel(plugin._sync, container);
+  };
+  panel = syncPage.mount(container, {
+    t, locale: () => context.i18n?.locale ?? "en", modal: (options) => context.ui.modal(options), state: state(),
+    actions: { retry: resume("retry"), startOver: resume("reset"), connectAsNew: resume("new") },
+  });
+  return { dispose() { active = false; panel.dispose(); } };
+}
+
+// ------------------------------------------------- what a run left behind, for the page
+const typePlugins = new Map([
+  ["table", ["Notible Tables", "notible.tables"]], ["habit", ["Notible Habits", "notible.habits"]],
+  ["notible.schemas.schema", ["Notible Schemas", "notible.schemas"]], ["notible.schemas.attachment", ["Notible Schemas", "notible.schemas"]],
+  ["notible.library.library", ["Notible Library", "notible.library"]], ["notible.library.item", ["Notible Library", "notible.library"]],
+  ["notification", ["Notible Notifications", "notible.notifications"]], ["reminder", ["Notible Notifications", "notible.notifications"]],
+]);
+
+/**
+ * The rows of a snapshot that validateSnapshot refused, with the reason a user can do something about.
+ * `here`: this device's rows and relations. Refused deletions and links count only when they would change something here.
+ */
+export function notTaken(snapshot, refused, types, device, here = {}) {
+  const items = [];
+  const ahead = (ms) => Number.isInteger(ms) && ms > Date.now() + CLOCK_SKEW;
+  // `until`: when this device takes it anyway, if both clocks are right by now.
+  const late = (name, ...stamps) => items.push({ name, reason: "clock", device, until: Math.max(...stamps.filter(ahead)) - CLOCK_SKEW });
+  for (const row of refused && Array.isArray(snapshot.objects) ? snapshot.objects : []) {
+    if (!row || !isString(row.type)) continue;
+    const name = isString(row.title) ? row.title : "";
+    if (types.size && !types.has(row.type)) {
+      const [plugin, pluginId] = typePlugins.get(row.type) ?? [row.type.slice(0, 100)];
+      items.push({ name, reason: "plugin", plugin, pluginId });
+    } else if ([row.created_at, row.updated_at, row.archived_at, row.trashed_at].some(ahead)) late(name, row.created_at, row.updated_at, row.archived_at, row.trashed_at);
+  }
+  if (refused > items.length) items.push({ name: device, reason: "rejected" });
+  const list = (value) => (Array.isArray(value) ? value : []);
+  const own = new Map(list(here.objects).map((row) => [row.id, row.title]));
+  for (const gone of list(snapshot.tombstones)) if (own.has(gone?.object_id) && ahead(gone.deleted_at)) late(own.get(gone.object_id), gone.deleted_at);
+  const edge = (link) => [link.from_id, link.to_id, link.kind].join("\n");
+  const links = new Set(list(here.relations).map(edge));
+  const stamps = [
+    ...list(snapshot.relations).filter((link) => link && own.has(link.from_id) && own.has(link.to_id) && !links.has(edge(link))).map((link) => link.created_at),
+    ...list(snapshot.relationTombstones).filter((link) => link && links.has(edge(link))).map((link) => link.deleted_at),
+  ].filter(ahead);
+  if (stamps.length) late("", ...stamps);
+  return items;
+}
+/** For the status line; the page has more words for it. */
+const clockText = (items) => {
+  const late = items.find((item) => item.reason === "clock");
+  return !late ? null : late.device ? t("This computer's clock, or the one on “{device}”, looks wrong. Compare the date and time on both.", { device: late.device }) : t("The clock on one of your computers looks wrong. Compare the date and time on all of them.");
+};
+/** Why one image waits. `reason` is Core's or the plugin's own sentence. */
+const imageReason = (name, reason) => (name.endsWith(".svg") ? "image-type" : /Reading pasted images is switched off/.test(reason) ? "image-access"
+  : reason === t("The image file is missing.") ? "image-missing" : "image-refused");
+// </sync-panel>
+
+/** What only the user's own server needs. Sync Simple has none of it. */
+const serverPanel = {
+  problem(error) {
+    const found = error?.code ? error : serverProblem(error), { code } = found;
+    if (code?.startsWith?.("credential-")) return { code: code.replace("credential", "sign-in"), ...(found.detail ? { detail: found.detail } : {}) };
+    if (code === "revoked") return { code: error.expired ? "expired" : "removed" };
+    if (code === "unreachable") return { code: "offline" };
+    if (code?.startsWith?.("certificate")) return { code: "certificate" };
+    if (/^pair-failed: (401|404)/.test(String(error?.message ?? error))) return { code: "bad-code" };
+    return error?.protocol ?? null;
+  },
+  form({ link: pasted, address, code, access }) {
+    const link = parsePairLink(pasted);
+    if (pasted && (!link || link.badFingerprint || !serverOrigin(link.origin))) throw asked("bad-link");
+    const origin = serverOrigin(link?.origin || address);
+    if (!origin) throw asked("no-server");
+    return { origin, code: pasted || code, access, link };
+  },
+  /** Looks and uses nothing up: [what `connect` needs, what the page shows]. */
+  async check(sync, form) {
+    const request = this.form(form);
+    const probe = await sync.context.data.sync.server.probe(request.origin, request.access);
+    if (!probe.info) throw asked("no-server");
+    const mismatch = protocolProblem(probe.info);
+    if (mismatch) throw mismatch;
+    if (probe.info.onboarded === false) throw asked("server-not-ready");
+    if (probe.status !== 200 || probe.origin !== request.origin) throw asked("no-server");
+    try { checkLinkPin(request.link, probe); } catch { throw asked("link-mismatch"); }
+    return [{ ...request, probe }, {
+      name: probe.info.name, version: probe.info.version, origin: probe.origin, fingerprint: probe.fingerprint,
+      trusted: probe.trusted, matchesLink: Boolean(request.link?.fingerprint),
+    }];
+  },
+  async connect(sync, checked, form, name, stored) {
+    const { storage, data } = sync.context;
+    const api = data.sync.server;
+    const request = this.form(form);
+    if (!checked || checked.origin !== request.origin || checked.code !== request.code
+        || JSON.stringify(checked.access) !== JSON.stringify(request.access)) throw asked("no-server");
+    let supplied;
+    try { supplied = migrationKey(null, request.link?.key, form.key); }
+    catch { throw asked(form.link ? "bad-link" : "wrong-key"); }
+    if (stored && supplied && supplied !== migrationKey(stored) && !form.replaceKey) throw asked("other-key");
+    const key = supplied || stored;
+    if (form.role === "other" && !key) throw asked("key-missing");
+    const { probe, origin } = checked;
+    const { grant } = await pairChecked(api, checked, name || t("Notible device"));
+    const next = { kind: "server", id: grant.id, vault: grant.vault, device: grant.device, origin,
+      fingerprint: probe.fingerprint, name: probe.info.name ?? "", version: probe.info.version ?? "", deviceName: name, moving: true };
+    try {
+      const selected = await verifyDestination(new ServerRemote(api, next), key ?? storage.get(pendingKey(next)), storage)
+        .catch((error) => { throw form.role === "first" && error.keyProblem === "key-missing" ? asked("not-empty") : error; });
+      if (storage.get("key") !== stored) throw asked("other-key");
+      await switchTarget(sync, next, selected);
+      if (!storage.commit) storage.delete(pendingKey(next));
+    } finally {
+      if (sync.target !== next) {
+        await api.device(grant.id, "leave").catch(() => {});
+        await api.forget(grant.id).catch(() => {});
+      }
+    }
+  },
+  /** "Try now", also for a device the server no longer accepts: it may be back. */
+  async look(sync) {
+    try {
+      const me = await sync.context.data.sync.server.device(sync.target.id, "me");
+      sync.remote.note(me.status === 200 ? null : serverRefusal(me.status === 401 ? me.data?.error : null));
+    } catch (error) { sync.remote.note(serverProblem(error)); }
+  },
+  async invite(sync) {
+    const { data, storage } = sync.context;
+    const { id } = sync.target;
+    const info = await data.sync.server.device(id, "info");
+    const mismatch = protocolProblem(info.data);
+    if (mismatch) throw mismatch;
+    if (info.status !== 200 || !info.data) throw asked("offline");
+    if (!canInvite(info.data)) throw asked("server-no-invite");
+    const key = storage.get("key");
+    const result = await data.sync.server.device(id, "invite", key || undefined);
+    if (result.status !== 201) throw result.status === 401 ? serverRefusal(result.data?.error) : new Error("invite: " + result.status);
+    return { link: result.link, qr: result.qr, hasKey: Boolean(key), code: result.data.code, expiresAt: result.data.expiresAt ?? Date.now() + 600_000 };
+  },
+};
 
 // ------------------------------------------------------------------- plugin
 
@@ -4156,18 +5903,48 @@ export default {
   manifest: {
     id: "notible.sync",
     name: "Notible Sync",
-    version: "0.5.2",
+    version: "0.5.3",
     apiVersion: "1.26",
     description: "Keep this workspace the same on your own computers through your Google Drive. Everything is encrypted on your computer first, so neither Notible nor Google can read it.",
     author: "Notible",
     permissions: ["data.sync", "data.read", "workspace.ui", "network"],
   },
 
-  onload(context) {
+  async onload(context) {
+    this._recovery = null;
+    this._context = context; // before the protected pairing storage goes over it
 
     if (context.i18n?.t) t = (key, values) => context.i18n.t(key, values);
+    if (context.data.sync?.pairing) {
+      try {
+        const storage = await pairingStorage(context.storage, context.data.sync.pairing);
+        if (storage.workspaceChanged) {
+          this._disposables = [context.settings.register({
+            id: "sync", title: t("Account & sync"),
+            mount: ({ container }) => syncScreen(this, context, container, storage),
+          })];
+          return;
+        }
+        context = { ...context, storage };
+      } catch (error) {
+        const key = error?.recoveryKey ?? context.storage.get("key");
+        context.ui.notice(t("Notible can’t read the saved connection on this Windows account. Your notes are safe. Try again to keep the connection."));
+        this._disposables = [context.settings.register({
+          id: "sync", title: t("Account & sync"),
+          mount: ({ container }) => this._sync || this._recovery
+            ? syncScreen(this, context, container)
+            : pausedPanel(this, context, container, null, key),
+        })];
+        return;
+      }
+    }
+    this.startSync(context);
+  },
+
+  startSync(context, settings) {
     const sync = new Sync(context);
     this._sync = sync;
+    this._recovery = null;
     // SYNC-TRANSPORT (Hive #9): in an agent sandbox with a shared folder,
     // sync through it instead of Google. Refused (false) everywhere else.
     if (!sync.target) context.data.sync.sandboxFolder?.available().then((shared) => {
@@ -4187,11 +5964,14 @@ export default {
     // Renders in this plugin's own detail pane on the Plugins screen (Core
     // draws `settings.register({ mount })` there), so it shows only when the
     // user picks this row — not on the empty Plugins screen for everyone.
-    this._disposables.push(context.settings.register({
+    const original = this._context ?? context;
+    const screen = settings ?? context.settings.register({
       id: "sync",
       title: t("Account & sync"),
-      mount: ({ container }) => mountPanel(sync, container),
-    }));
+      mount: ({ container }) => syncScreen(this, original, container),
+    });
+    this._disposables.push(screen);
+    sync.onCopied = () => stopCopied(this, sync, original, screen);
 
     this._disposables.push(context.commands.register({
       id: "now",
@@ -4221,6 +6001,14 @@ export default {
       if (!(context.storage.get("auto") ?? true) || !(sync.remote.signedIn() && Boolean(context.storage.get("key")))) return;
       sync.run().catch(() => {});
     };
+    sync.retryDrive = remote => {
+      if (this._sync !== sync || context.storage.get("auto") === false) return;
+      clearTimeout(this._driveTimer);
+      sync.retryAt = Date.now() + 45000;
+      this._driveTimer = setTimeout(() => {
+        if (this._sync === sync && sync.remote === remote && !remote.accessToken) autoRun();
+      }, 45000);
+    };
     // A short native wait wakes us for remote writes. Keep the timer too:
     // network shares may miss notifications or refuse a watch entirely.
     sync.watchFolder = () => {
@@ -4234,10 +6022,18 @@ export default {
         if (!active()) return;
         const changed = await context.data.sync.folder.watch(target.id).catch(() => false);
         if (!active()) return;
-        this._watchTimer = setTimeout(() => {
-          if (active() && changed && !sync.applying) autoRun();
-          if (active()) void wait();
-        }, changed ? 1500 : 3000);
+        const resume = () => {
+          if (!active()) return;
+          // Don't consume a notification while the previous run is still
+          // applying. Core compares directory metadata when we rearm.
+          if (changed && sync.applying) {
+            this._watchTimer = setTimeout(resume, 1500);
+            return;
+          }
+          if (changed) autoRun();
+          void wait();
+        };
+        this._watchTimer = setTimeout(resume, changed ? 1500 : 3000);
       };
       void wait();
     };
@@ -4264,6 +6060,7 @@ export default {
           if (result.reset) {
             context.storage.delete(cursorKey(target));
             sync.seen = new Map();
+            sync.pushedDigest = undefined;
             autoRun();
           } else if (result.items?.length) {
             context.storage.set(cursorKey(target), result.cursor);
@@ -4279,7 +6076,8 @@ export default {
             sync.setStatus("error", error?.message || String(error));
             return;
           }
-          const ms = Math.min(300_000, 5000 * 2 ** Math.min(failures - 1, 6));
+          const ms = Math.min(45_000, 5000 * 2 ** Math.min(failures - 1, 6));
+          sync.retryAt = Date.now() + ms;
           if (sync.status.state !== "busy") sync.setStatus("error", `${error?.message || String(error)} ${t("Next try in {seconds} s.", { seconds: Math.round(ms / 1000) })}`);
           await pause(ms);
         }
@@ -4303,6 +6101,7 @@ export default {
     clearInterval(this._timer);
     clearTimeout(this._watchTimer);
     clearTimeout(this._startTimer);
+    clearTimeout(this._driveTimer);
     clearTimeout(this._changeTimer);
     this._timer = null;
     for (const disposable of this._disposables ?? []) disposable.dispose?.();

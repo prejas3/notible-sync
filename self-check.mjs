@@ -7,7 +7,10 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import plugin, { migrationKey, verifyDestination, canInvite, protocolProblem, ServerRemote, Sync, SharedFolder, encodeKey, decodeKey, seal, unseal, safeParse, validateSnapshot, planApply, gunzip, mediaNamesIn, mediaNamesOf, mergeTableProps, mergeEmbeddedTables, nextBases, planConflicts, objectHash, pluralText, CHANGES_IN, MERGED, EDITED_BOTH, HELD_BACK } from "./main.js";
+import { inlinedPage, pageBlock } from "../../scripts/sync-page-inline.mjs";
+assert.equal(inlinedPage(readFileSync(new URL("./main.js", import.meta.url), "utf8").replace(/\r\n/g, "\n")), pageBlock());
+import { checkPairing, checkDriveRefresh } from "../shared/sync-pairing.check.mjs";
+import plugin, { leaveServer, pairingStorage, recoverPairing, reconnect, migrationKey, verifyDestination, canInvite, protocolProblem, serverProblem, problemOf, ServerRemote, Sync, SharedFolder, encodeKey, decodeKey, seal, unseal, safeParse, validateSnapshot, planApply, gunzip, mediaNamesIn, mediaNamesOf, mergeTableProps, mergeEmbeddedTables, nextBases, planConflicts, objectHash, pluralText, CHANGES_IN, MERGED, EDITED_BOTH, HELD_BACK } from "./main.js";
 // SYNC-MERGE-A (Hive #5): main.js carries a copy of plugins/shared/sync-merge.js.
 import { inlinedBlock, sourceBlock } from "../../scripts/sync-merge-inline.mjs";
 import { checkNotices } from "../shared/sync-notice.check.mjs";
@@ -37,6 +40,44 @@ for (const [v, action] of [[0, "Update the server"], [2, "Update Notible"]]) {
   }, { id: "fixture" });
   await assert.rejects(remote.list(), { message: error.message });
 }
+for (const [reason, blocked] of [["Proxy login required", false], ["Header removed", false], ["This device was removed from the server", true], ["Invalid credentials", true]]) {
+  const remote = new ServerRemote({ request: async () => ({ status: 401, data: btoa(JSON.stringify({ error: reason })) }) }, {});
+  await assert.rejects(remote.list(), { code: blocked ? "revoked" : "unreachable" });
+  assert.equal(remote.signedIn(), !blocked);
+}
+{
+  // NO-513: Windows' credential store. The entry may only answer late, so nothing is cleared, and the next request may work.
+  let answer;
+  const remote = new ServerRemote({ request: async () => { if (answer) throw answer; return { status: 200, data: btoa(JSON.stringify({ blobs: [], next: null })) }; } }, { id: "fixture" });
+  for (const [text, code] of [
+    ["No matching entry found in secure storage", "credential-missing"],
+    ["Couldn't access platform secure storage: Windows ERROR_NO_SUCH_LOGON_SESSION", "credential-locked"],
+    ["Platform secure storage failure: Windows error code 5", "credential-locked"],
+    ["Platform secure storage failure: Windows error code 87", "credential-locked"],
+    ["Platform secure storage failure: Windows error code 8", "credential-full"],
+    ["Something else", "http"],
+  ]) {
+    answer = text; // Tauri rejects with plain text
+    await assert.rejects(remote.list(), { code }, text);
+    assert.equal(remote.signedIn(), true, `${text}: still paired`);
+    if (code !== "http") assert.equal(problemOf({ context: { storage: {} } }, serverProblem(text), { remote }).code, code.replace("credential", "sign-in"));
+    if (code !== "http") assert.equal(problemOf({ context: { storage: {} } }, text, { remote }).code, code.replace("credential", "sign-in"), "while connecting");
+    answer = null;
+    await remote.call("GET", "blobs?prefix=device-");
+    assert.equal(remote.problem, null, `${text}: a late answer goes on`);
+  }
+}
+{
+  // NO-476: other devices read at most 64 MB, so a larger file is refused here, before any request.
+  let sent = 0;
+  const remote = new ServerRemote({ request: async () => { sent++; return { status: 507, data: "" }; } }, { id: "fixture" });
+  const limit = 64 * 1024 * 1024;
+  await assert.rejects(remote.upload("device-a.json", new Uint8Array(limit + 1)), (error) => error.code === "too-large" && error.pageProblem.code === "too-large" && /64 MB/.test(error.message));
+  assert.equal(sent, 0);
+  assert.equal(remote.problem, null, "the server is not to blame");
+  await assert.rejects(remote.upload("device-a.json", new Uint8Array(limit)), { full: true });
+  assert.equal(sent, 1, "exactly the limit still goes");
+}
 const unrelated = new ServerRemote({ request: async () => ({ status: 426, data: "" }) }, {});
 await assert.rejects(unrelated.list(), (error) => !error.message.includes("Update"));
 assert(!protocolProblem({ protocol: { min: 3, max: 1 } }).message.includes("Update"));
@@ -47,6 +88,34 @@ assert(!protocolProblem({ protocol: { min: 3, max: 1 } }).message.includes("Upda
 // altogether fails with "Cannot read properties of undefined (reading 'id')",
 // which says nothing about the cause — so assert it here instead.
 const declared = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
+for (const status of [429, 401, 503, 200]) {
+  const notices = [];
+  let forgotten = 0;
+  const server = {
+    request: async () => ({ status: 429 }),
+    device: async (_, action) => { assert.equal(action, "leave"); return { status, data: { ok: true } }; },
+    forget: async () => { forgotten++; },
+  };
+  const context = { data: { sync: { server } }, storage: new Map(), ui: { notice: msg => notices.push(msg) } };
+  assert.equal(await leaveServer({ context }, { id: "fixture", device: "a" }), status === 200);
+  assert.equal(forgotten, 1);
+  assert.equal(notices.length, status === 200 ? 0 : 1);
+  if (notices.length) assert.match(notices[0], /admin panel/);
+}
+await checkDriveRefresh(Sync, plugin);
+await checkPairing(pairingStorage, recoverPairing, reconnect, plugin);
+{
+  const values = new Map([["key", "fixture"], ["refreshToken", "test-token"]]);
+  let record = null;
+  const storage = await pairingStorage({
+    get: k => values.get(k), keys: () => [...values.keys()], delete: k => values.delete(k),
+  }, { read: async () => record, replace: async value => { record = value; } });
+  let revoked = false;
+  const sync = new Sync({ storage, data: { sync: {} }, oauth: { google: { revoke: async () => { revoked = true; } } } });
+  await sync.remote.signOut();
+  assert.ok(revoked);
+  assert.deepEqual(JSON.parse(record), { key: "fixture" });
+}
 assert.ok(plugin.manifest, "the entry module must export a manifest, not just onload");
 for (const field of ["id", "name", "version", "apiVersion", "description", "author"]) {
   assert.equal(plugin.manifest[field], declared[field], `${field} must match plugin.json`);
@@ -76,6 +145,33 @@ assert.throws(() => decodeKey("TOO-SHORT"), /32 bytes/, "a truncated key must be
 
 // --- sealed round trip
 const key = crypto.getRandomValues(new Uint8Array(32));
+// One refused image cannot starve the rest. The next cycle retries it.
+{
+  const pictures = Array.from({ length: 5 }, () => crypto.randomUUID() + ".png");
+  const svg = crypto.randomUUID() + ".svg";
+  const objects = [...pictures, svg].map((name, i) => ({ title: "Gallery " + i, content: "media/" + name }));
+  const uploaded = [];
+  const sync = new Sync({ storage: new Map(), data: { sync: { media: {
+    missing: async () => [pictures[4]], read: async () => "AA==",
+  } } } });
+  let refuse = true;
+  sync.remote = {
+    mediaFolderId: async () => "media", list: async () => uploaded.map(name => ({ name })),
+    upload: async name => {
+      if (refuse && name === pictures[0] + ".bin") throw new Error("HTTP 500");
+      uploaded.push(name);
+    },
+  };
+  const notes = [];
+  assert.equal((await sync.syncMedia({ objects }, key, notes)).pushed, 3);
+  assert.match(notes.join(" "), /Gallery 0.*500/);
+  assert.match(notes.join(" "), /Gallery 4.*missing/);
+  assert.match(notes.join(" "), /Gallery 5.*SVG/);
+  refuse = false;
+  assert.equal((await sync.syncMedia({ objects }, key, [])).pushed, 1);
+  assert.equal(uploaded.length, 4);
+}
+
 const sealed = await seal(key, snapshot());
 assert.deepEqual(await unseal(key, sealed), snapshot(), "a snapshot must survive seal/unseal");
 assert.ok(!new TextDecoder().decode(sealed).includes("dev-1"), "the device id must not be readable in the ciphertext");
@@ -83,12 +179,12 @@ assert.ok(!new TextDecoder().decode(sealed).includes("dev-1"), "the device id mu
 // The whole peer-authentication story rests on these two.
 await assert.rejects(
   unseal(crypto.getRandomValues(new Uint8Array(32)), sealed),
-  /not written by a paired device/,
+  /not written by one of your devices/,
   "a snapshot sealed under another key must be refused",
 );
 const tampered = Uint8Array.from(sealed);
 tampered[tampered.length - 1] ^= 1;
-await assert.rejects(unseal(key, tampered), /not written by a paired device/, "a flipped bit must be refused");
+await assert.rejects(unseal(key, tampered), /not written by one of your devices/, "a flipped bit must be refused");
 
 // Migration must never silently replace the key or write to an unrelated vault.
 for (const committed of [false, true]) {
@@ -104,7 +200,7 @@ assert.throws(() => migrationKey(encodeKey(key), typed, ""), /differs/);
 assert.throws(() => migrationKey(null, "", typed.slice(1)), /52/);
 const occupied = { list: async () => [{ id: "snapshot" }], download: async () => sealed };
 await verifyDestination(occupied, encodeKey(key));
-await assert.rejects(verifyDestination(occupied, encodeKey(raw)), /does not match/);
+await assert.rejects(verifyDestination(occupied, encodeKey(raw)), /does not open the data/);
 await assert.rejects(verifyDestination(occupied), /key is missing/);
 // Joining must fail before changing the local selection, even after a
 // successful first download. Exercise only the existing read-only preflight.
@@ -119,9 +215,9 @@ await assert.rejects(verifyDestination(occupied), /key is missing/);
       return sealed;
     },
   };
-  await assert.rejects(verifyDestination(remote, encodeKey(key), [], local), /connection interrupted/);
+  await assert.rejects(verifyDestination(remote, encodeKey(key), local), /connection interrupted/);
   assert.deepEqual([...local], before);
-  await assert.rejects(verifyDestination(remote, encodeKey(raw), [], local), /does not match/);
+  await assert.rejects(verifyDestination(remote, encodeKey(raw), local), /does not open the data/);
   assert.deepEqual([...local], before);
 }
 const empty = { list: async () => [], mediaFolderId: async () => "media/" };
@@ -147,17 +243,16 @@ const empty = { list: async () => [], mediaFolderId: async () => "media/" };
       return { status: 200 };
     },
   };
-  const join = (id, supplied) => verifyDestination(new ServerRemote(api, { id, vault: "one" }), supplied, [], new Map());
+  const join = (id, supplied) => verifyDestination(new ServerRemote(api, { id, vault: "one" }), supplied, new Map());
   const results = await Promise.allSettled([join("a"), join("b")]);
   assert.equal(puts, 2);
   const winners = results.filter(r => r.status === "fulfilled");
   assert.equal(winners.length, 1);
-  assert.match(results.find(r => r.status === "rejected").reason.message, /already contains data/);
-  await assert.rejects(join("b", encodeKey(raw)), /does not match/);
+  assert.match(results.find(r => r.status === "rejected").reason.message, /already data/);
+  await assert.rejects(join("b", encodeKey(raw)), /does not open the data/);
   assert.equal(await join("b", winners[0].value), winners[0].value);
 }
-await assert.rejects(verifyDestination(empty, undefined, ["missing.png"]), /images/);
-await assert.rejects(verifyDestination({ ...empty, list: async prefix => prefix ? [{ id: "media" }] : [] }), /already contains data/);
+await assert.rejects(verifyDestination({ ...empty, list: async prefix => prefix ? [{ id: "media" }] : [] }), /already data/);
 
 // --- dangerous keys are stripped
 // Asserting on Object.prototype here would pass with a plain JSON.parse too,
@@ -225,8 +320,9 @@ assert.ok(mixed.rejected.some((line) => line.includes("unknown type")));
   for (let attempt = 1; attempt <= 2; attempt++) {
     const result = await sync.run();
     assert.equal(downloads, attempt);
-    assert.equal(result.incomplete, true);
-    assert.match(result.notes.join(" "), /skipped 1 object/);
+    assert.equal(result.incomplete, false);
+    assert.equal(sync.status.state, "error");
+    assert.match(result.notes.join(" "), /missing.plugin/);
   }
 }
 
@@ -484,3 +580,15 @@ await checkSharedFolder(SharedFolder);
 }
 
 console.log("Notible Sync self-check passed.");
+
+import { checkPlaces } from "../shared/sync-place.check.mjs";
+await checkPlaces(await import("./main.js"), false);
+
+import { checkUnread } from "../shared/sync-unread.check.mjs";
+await checkUnread(await import("./main.js"), false);
+
+import { checkLast } from "../shared/sync-last.check.mjs";
+await checkLast(await import("./main.js"), false);
+
+import { checkOwn } from "../shared/sync-own.check.mjs";
+await checkOwn(await import("./main.js"), false);

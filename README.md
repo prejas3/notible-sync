@@ -1,77 +1,94 @@
 # Notible Sync
 
-## Choose a destination
+## Choose a place
 
-Google Drive remains the default. On Windows with folder support, open
-**Settings → Sync → Choose sync folder** and select the same parent folder
-on each computer. It can be a NAS share, USB disk or a folder replicated
-by Syncthing or Nextcloud. Notible creates a **Notible Sync** subfolder.
-Create a workspace key once and enter it on your other devices. The key stays
-on the devices. Only encrypted snapshots and media go into the exchange.
+Your devices meet in one place: your own server, Google Drive or a shared folder. Open
+**Settings → Sync** and choose it. Each device uses one place at a time.
 
-The database stays local. If a drive goes offline, reconnect it and choose
-**Synchronise now**. Network notifications and exclusive creation depend
-on the filesystem. Sync also polls and ignores provider conflict copies.
-The exchange supports 64 MiB per file, 20,000 files and 1 GiB total.
-**Use Google Drive** switches back and leaves the folder contents in place.
+**Shared folder** (Windows): select the same parent folder on each computer. It
+can be a NAS share, a USB disk or a folder replicated by Syncthing or
+Nextcloud. Notible creates a **Notible Sync** subfolder. The first device creates
+an encryption key, and you enter it on the others. The key stays on the
+devices. Only encrypted notes and images go into the folder.
+
+The database stays local. If the folder goes offline, bring it back and choose
+**Try now**. Network notifications and exclusive creation depend on the
+filesystem. Sync also polls and ignores provider conflict copies. A folder
+holds up to 64 MB per file, 20,000 files and 1 GB in all.
+
+**Change place…** (under **Details**) moves this device: it syncs once more in the
+old place, says what wouldn't come along, and only then switches. The old files stay
+where they are. Your other devices are told that this one moved.
 
 ## Own server
 
 Run [Notible Server](https://github.com/prejas3/notible-server) yourself, then open
-**Settings → Sync → Use own server** on the first device.
+**Settings → Sync** on the first device and choose **No, this is the first**,
+then **Own server**.
 
 1. **Find on this network** lists servers announced over mDNS on the same
    network. Otherwise type the address, for example
    `https://notible.local:7443`.
-2. Enter a pairing code from the server's admin page (or
-   `notible-server device pair VAULT`) and choose **Check server**. A server
-   with its own certificate shows its SHA-256 fingerprint. Compare it with
-   the one on the admin page or in the server log, then **Pair this device**.
-   Notible asks once more and pins that certificate.
-3. Save the workspace key created for an empty vault. The key never goes to the server.
+2. Type a code from the server panel, **Devices → Add a device** (or from
+   `notible-server device pair VAULT`). It works once, for 10 minutes. A server
+   with its own certificate shows its SHA-256 fingerprint: compare it with the
+   one in the server panel. Notible asks once more and remembers that
+   certificate.
+3. **Connect and send**, then save the **encryption key**. The server never
+   gets it.
 
-Choose **Join an existing vault**. On the connected device open **Settings → Sync → Own server → Add a device**. Paste the private link on the new device. For manual entry use the server address, an eight-character pairing code and the 52-character **Workspace key**. Dashes and case are optional. Use **Show key** in private to check it. A correctly formatted but wrong key can use up the code. Request another code after correcting the key.
+To connect another device, open **Settings → Sync → Add a device** on one that
+syncs. It shows a `notible://pair` link and a QR code with the address, the
+fingerprint, a one-time code (10 minutes) and, after the `#`, the encryption
+key. On the new device choose **Yes, connect this device** and paste the link.
+If you can't move a link, choose **I have a code and key** there and type the
+address, the code and the 52-character key.
 
-Back up both devices before pairing. Sync downloads the vault, merges by ID and uploads the result. Distinct items stay, even if they share a title. For overlapping edits the newer version wins and the older may become a conflict copy. Deletions travel too. Trashed notes stay in the Trash on first join. Sync saves unsent edits as conflict copies if a note is deleted. On first join or rejoining, notes deleted on one device may return as copies. This protection applies only to notes.
+Back up both devices first. Sync merges by ID. Different notes stay, even with
+the same title. For overlapping edits the newer version wins and the older may
+become a conflict copy. Deletions travel too. On first connection, items in the
+Trash stay there. Unsent edits to deleted items may return as conflict copies.
+A device still on Sync 0.5.2 or older passes deletions on without saying who made
+them, so in rare cases an edit the deleter never saw is lost. Update Sync on
+every device.
+Copies of items with children and other plugin types stay in Trash. Sync does
+not copy links or move children.
 
 Server and app versions are independent. Compatible v1 servers keep syncing
-even when an optional feature is missing. **Add a device** requires Notible
-Server 1.0 or later advertising `device-invite`. If the button is disabled,
-generate a code in the server panel and transfer the workspace key privately.
-Use **Check connection** after a server upgrade to refresh availability.
+even when an optional feature is missing. Links need Notible Server 1.0 or
+later (`device-invite`). Without it, use a code and the encryption key.
 
-To connect another device, choose **Add a device** on a paired one. It shows a QR
-code and a `notible://pair` link with the address, the fingerprint, a
-one-time code (10 minutes) and, after the `#`, the workspace key. Paste the
-link into **Use own server** on the new device. That device takes the key
-from the link, and the key is never sent to the server.
+The server has a new address? **Change place…**, **Yes, connect this device**, and
+a new link or code: the encryption key stays the same.
 
 - **Device credential**: Core keeps the device token, the pinned
   fingerprint and an optional Cloudflare Access service token in Windows
   Credential Manager. Plugins and the webview never see them.
-- **Status**: the panel shows the server, this device's name on it,
-  whether it is reachable, the last sync, changes waiting to be sent and
-  the certificate.
+- **Status**: the page says whether everything is synced, when, with which
+  devices, and what is waiting and why. **Details** has the address, the
+  server's version and the certificate.
 - **Feed**: another device's upload starts a run within seconds through the
   server's change feed. Offline, work goes on: the feed retries after 5 s,
   doubling to 5 minutes, and sends what waited once the server answers.
-- **Certificate changed**: sync stops and says so. If the certificate was
-  renewed on purpose, **Pair again**. If the old one is back, **Check
-  connection**.
-- **Removed device**: a device revoked on the server says so and offers
-  **Pair again**. A new pairing starts a fresh change feed, which a restored
+- **Certificate changed**: sync stops and says so. If you
+  renewed the certificate, choose **I renewed the certificate** and compare the
+  new fingerprint. If the old one is back, **Try now**.
+- **Removed device**: a device removed in the server panel says so and offers
+  **Connect again**. A new connection starts a fresh change feed, which a restored
   server needs.
-- **Disconnect** deletes this device's snapshot on the server and removes
-  the device while the server answers, then forgets the credential and
-  returns to Google Drive. Notes stay on the device. Moving between Drive, a
+- **Disconnect** syncs once more, then removes the device while the
+  server answers. If that sync fails, it names what wasn't sent and lets you
+  go on or cancel. This device's encrypted snapshot stays on the server, so
+  another device with the key can still read it. The app then forgets the credential and
+  clears the local key on Core with protected pairing. Notes stay on the device. Moving between Drive, a
   folder and a server uploads this device's workspace to the new
   destination and leaves the old one as it was.
 
 ## Google Drive
 
 > **Two sync plugins, two purposes.** This one (`notible.sync`) is the version
-> **with pairing**: the key never leaves your devices, and adding another
-> machine takes a deliberate step. The version **without pairing**
+> **with a key of your own**: it never leaves your devices, and adding another
+> machine takes a deliberate step. The version **without a key to copy**
 > (convenience at the cost of privacy) is `plugins/notible-sync-simple`. They
 > use separate Drive folders and separate ids, so they never mix.
 
@@ -88,16 +105,44 @@ Each device writes **one file**, `device-<id>.json`, in a visible
 writes to someone else's file, so there are no write conflicts, locks or
 CRDTs.
 
+In a folder or on Drive the name also carries a mark of the installation,
+`device-<id>-<mark>.json`, so two copies of one Notible folder never write the
+same file. The old `device-<id>.json` stays after an update, as does the file
+of a copy that was connected as a new device: another copy may still write it.
+Other devices read past what is older in it. Once every device is updated and
+has synced, you can delete it by hand.
+A server names each device's file itself and refuses a write over a version
+the device hasn't seen.
+
+### Copied Notible folders
+
+If you copied the Notible data folder to another computer and use both:
+
+- Update **Notible and this plugin on both computers**. A copy that still runs
+  an older version is not recognised, and its changes may not reach the other
+  copy.
+- Once both are updated, one of them pauses at its next sync and offers
+  **Connect as a new device**. Nothing is overwritten. Until you connect it, the
+  newest changes made there may stay only on that computer.
+- A **full clone** of a computer (the whole disk, or Notible's data together
+  with its local app data at the same path) can't be told apart. Connect the
+  clone as a new device **before it syncs**: with Sync's automatic runs off or
+  the computer offline, create a backup on the clone in **Settings → Backups
+  and recovery** and restore that backup there. Sync then pauses and offers **Connect as a new device**.
+
+### Changes
+
 The plugin reads and writes through `context.data.sync`, the change log
 Notible keeps for every save. Deletions therefore travel as real tombstones,
 not as a guess that "the object is missing, so it was deleted".
 
 ## First run
 
-1. On the first device: Settings → Plugins → Notible Sync →
-   **Sign in with Google**, then **Create a new key**.
-2. Copy the key to the second device and enter it in the same field there.
-3. **Synchronise now** on both sides.
+1. On the first device: **Settings → Sync**, **No, this is the first**, **Google
+   Drive**, sign in and connect. Save the encryption key.
+2. On the second device: **Yes, connect this device**, **Google Drive**, the same
+   account, and paste the key.
+3. **Sync now** on both sides.
 
 The order of the first clicks does not matter. Nothing is merged and nothing
 disappears: if you have an "Acme" project on both machines, you end up with
@@ -119,8 +164,8 @@ plugins apart, so once this is on, **every** installed plugin can read your
 pasted images and send them anywhere. Keep it on only while you sync, and
 only with plugins you trust.
 
-Without it everything else works as usual: notes travel, and the status says
-"images not sent" once.
+Without it everything else works as usual: notes travel, and the page lists the
+notes whose images are waiting, and why.
 
 What it does not do: an image deleted on one machine **does not disappear**
 from Drive or from the other machine. A file tombstone would be another path
@@ -132,7 +177,7 @@ to unrecoverable data loss, while an orphaned image only costs space.
 - **It does not merge duplicates.** That is a separate feature, not written yet.
 - **It is not real time.** By default it syncs automatically: at start-up,
   about a minute after a change and every N minutes (this can be turned off).
-  The panel shows when each device last sent changes.
+  The page shows when each device last sent changes.
 - **Editing on two devices at once.** A note edited on two devices between
   syncs usually keeps both changes: different paragraphs, titles and
   properties merge, and tables merge cell by cell. A conflict copy
@@ -150,7 +195,7 @@ to unrecoverable data loss, while an orphaned image only costs space.
 sent anywhere, so it cannot be recovered. Your local notes stay completely
 safe: you lose the copy, not the data.
 
-**Every paired device is equally trusted.** Encryption proves that a snapshot
+**Every connected device is equally trusted.** Encryption proves that a snapshot
 was written by someone holding the key; it cannot tell a laptop from a PC.
 That is the right model for your own machines, but it would not be enough for
 sharing a workspace with another person.
@@ -165,10 +210,24 @@ at `drive.file`.
 **Signing in needs no code to copy.** Core opens the browser and catches the
 response on `127.0.0.1`, the flow meant for desktop apps.
 
-**The refresh token is kept in `context.storage`**, that is, the webview's
-`localStorage`. Any other installed plugin can read it. That is why
-"Sign out" also revokes the token at Google: sign out when you stop using the
-plugin.
+**After restoring any database backup**, Sync pauses to prevent an older
+snapshot from replacing newer data. You can show and copy the saved key in
+Sync settings. Choose **Connect as a new device** to start setup again with
+fresh sync history. Deleted notes may return as conflict copies. For a server,
+use a new link or code. Check the new connection before you remove the old
+device in the server panel.
+
+**Local connection data**. On Windows, Notible saves the
+key, device name, place and Google refresh token in a local encrypted
+record. The plugin verifies the new copy before removing the old one.
+Older Core versions use WebView storage, which other plugins can read and
+which can lose recent changes in a crash. Sign out to revoke Google access.
+
+**Before downgrading**, save your encryption key. Sync 0.5.1 and
+0.5.2 cannot read the protected copy. Expect to connect again. On returning to
+the new version, the protected state wins over any changes made by an older
+plugin, including after Disconnect. Save the key before disconnecting if
+you will need to reopen an encrypted folder.
 
 **The `Notible Sync` folder is visible on your Drive** and you can delete it.
 That deletes nothing in your notes: a missing peer file is never read as a
